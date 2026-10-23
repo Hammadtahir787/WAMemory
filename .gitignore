@@ -1,0 +1,82 @@
+# Built application files
+*.apk
+*.aar
+*.ap_
+*.aab
+
+# Files for the ART/Dalvik VM
+*.dex
+
+# Java class files
+*.class
+
+# Generated build directories
+build/
+app/build/
+*/build/
+out/
+bin/
+gen/
+
+# Gradle files & caches
+.gradle/
+buildOutput/
+
+# Local configuration (SDK paths, local environment)
+local.properties
+
+# Android Studio / IntelliJ IDEA
+.idea/
+*.iml
+.idea/caches/
+.idea/libraries/
+.idea/modules.xml
+.idea/workspace.xml
+.idea/shelf/
+.idea/assetWizardSettings.xml
+.idea/navEditor.xml
+.idea/gradle.xml
+.idea/compiler.xml
+.idea/misc.xml
+.idea/vcs.xml
+*.ipr
+*.iws
+
+# Kotlin compiler caches
+.kotlin/
+
+# Keystores & Signing secrets
+*.jks
+*.keystore
+signing.properties
+google-services.json
+
+# Local databases, backups, and dumps
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.bak
+*.tmp
+*.b64
+*.log
+
+# Personal / Test media files in project root
+*.mp4
+*.mkv
+*.3gp
+*.mov
+*.opus
+*.m4a
+*.aac
+WhatsApp Video*.mp4
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db

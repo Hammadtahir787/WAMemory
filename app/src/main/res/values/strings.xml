@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">WAMemory</string>
+    <string name="notification_service_label">WAMemory WhatsApp Archiver</string>
+    <string name="notification_channel_name">WAMemory Service Alerts</string>
+    <string name="notification_channel_desc">Notifications for background media archiving and system status</string>
+</resources>

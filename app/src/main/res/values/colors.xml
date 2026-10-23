@@ -1,0 +1,9 @@
+<resources>
+    <color name="primary_dark">#12161A</color>
+    <color name="surface_dark">#182026</color>
+    <color name="teal_accent">#00A884</color>
+    <color name="teal_light">#00BFA5</color>
+    <color name="cyan_accent">#00E5FF</color>
+    <color name="text_primary">#E1E7EC</color>
+    <color name="text_secondary">#8E9BA7</color>
+</resources>

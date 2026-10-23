@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.5"
+        android:scaleY="0.5"
+        android:translateX="27"
+        android:translateY="27">
+        <!-- Shield and Message bubble icon -->
+        <path
+            android:fillColor="#00A884"
+            android:pathData="M54,12 C33,12 16,28 16,48 C16,55 18.2,61.6 22.2,67.1 L18,84 L35.6,79.8 C41,82.8 47.3,84 54,84 C75,84 92,68 92,48 C92,28 75,12 54,12 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M42,42 L66,42 A4,4 0 0,1 70,46 L70,54 A4,4 0 0,1 66,58 L42,58 A4,4 0 0,1 38,54 L38,46 A4,4 0 0,1 42,42 Z" />
+        <path
+            android:fillColor="#00A884"
+            android:pathData="M48,48 L60,48 M48,52 L56,52"
+            android:strokeColor="#12161A"
+            android:strokeWidth="2" />
+    </group>
+</vector>
