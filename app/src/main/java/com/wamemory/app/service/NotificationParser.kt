@@ -35,7 +35,13 @@ data class RawNotificationData(
     /** Learned Instagram account handles belonging to the device owner (for when subText is omitted). */
     val extraSelfNames: Set<String> = emptySet(),
     /** Peer display names extracted from Notification.EXTRA_PEOPLE_LIST (e.g. Android Person shortcuts). */
-    val extraPeopleNames: List<String> = emptyList()
+    val extraPeopleNames: List<String> = emptyList(),
+    /** Whether the notification payload contains an image attachment or picture preview. */
+    val hasImageAttachment: Boolean = false,
+    /** Resolved MIME type of an inline attachment if exposed by MessagingStyle / android.messages. */
+    val attachmentMimeType: String? = null,
+    /** Notification.EXTRA_INFO_TEXT if present. */
+    val infoText: String? = null
 )
 
 data class CallParseResult(
@@ -96,12 +102,17 @@ object NotificationParser {
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()
         val summaryText = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+        val infoText = extras.getCharSequence(Notification.EXTRA_INFO_TEXT)?.toString()
         val conversationTitle = extras.getCharSequence(NotificationCompat.EXTRA_CONVERSATION_TITLE)?.toString()
         val hiddenConversationTitle = extras.getCharSequence("android.hiddenConversationTitle")?.toString()
         val bigTitle = extras.getCharSequence(Notification.EXTRA_TITLE_BIG)?.toString()
         val rawTextLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
         val category = notification.category
         val isExplicitSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0
+
+        var hasImageAttachment = extras.containsKey(Notification.EXTRA_PICTURE) ||
+            extras.containsKey("android.pictureIcon")
+        var attachmentMimeType: String? = if (hasImageAttachment) "image/*" else null
 
         // 1. Extract messaging style messages if available (via AndroidX or raw android.messages parcelables)
         val messagingMessages = mutableListOf<ParsedMessagingMessage>()
@@ -149,6 +160,19 @@ object NotificationParser {
                     continue
                 }
                 val senderName = rawSenderName ?: selfName ?: SELF_SENDER
+                val msgDataMime = msg.dataMimeType?.lowercase()?.trim()
+                if (msg.dataUri != null) {
+                    val isNonImageMime = msgDataMime != null &&
+                        (msgDataMime.startsWith("audio/") || msgDataMime.startsWith("video/"))
+                    if (!isNonImageMime && (msgDataMime.isNullOrBlank() || msgDataMime.startsWith("image/") || msgDataMime == "application/octet-stream")) {
+                        hasImageAttachment = true
+                        if (!msgDataMime.isNullOrBlank()) {
+                            attachmentMimeType = msgDataMime
+                        }
+                    } else if (attachmentMimeType == null && !msgDataMime.isNullOrBlank()) {
+                        attachmentMimeType = msgDataMime
+                    }
+                }
                 var msgText = msg.text?.toString()
                 if (msgText.isNullOrBlank()) {
                     val cleanFallback = extractCleanFallbackText(text?.takeIf { it.isNotBlank() } ?: bigText?.takeIf { it.isNotBlank() }, senderName)
@@ -179,6 +203,7 @@ object NotificationParser {
         }
 
         if (messagingStyle == null && messagingMessages.isEmpty()) {
+            @Suppress("DEPRECATION")
             val rawMessages = extras.getParcelableArray("android.messages")
             if (rawMessages != null) {
                 for (item in rawMessages) {
@@ -187,14 +212,37 @@ object NotificationParser {
                         if (isSelfName(senderName, selfName, extraSelfNames)) {
                             continue
                         }
+                        val nestedExtras = item.getBundle("extras")
+                        @Suppress("DEPRECATION")
+                        val hasRawUri = item.containsKey("dataUri") ||
+                            item.containsKey("uri") ||
+                            nestedExtras?.containsKey("dataUri") == true ||
+                            nestedExtras?.containsKey("uri") == true
+                        val rawMime = (item.getString("type")
+                            ?: item.getString("dataMimeType")
+                            ?: nestedExtras?.getString("type")
+                            ?: nestedExtras?.getString("dataMimeType"))
+                            ?.lowercase()?.trim()
+                        if (hasRawUri) {
+                            val isNonImageMime = rawMime != null &&
+                                (rawMime.startsWith("audio/") || rawMime.startsWith("video/"))
+                            if (!isNonImageMime && (rawMime.isNullOrBlank() || rawMime.startsWith("image/") || rawMime == "application/octet-stream")) {
+                                hasImageAttachment = true
+                                if (!rawMime.isNullOrBlank()) {
+                                    attachmentMimeType = rawMime
+                                }
+                            } else if (attachmentMimeType == null && !rawMime.isNullOrBlank()) {
+                                attachmentMimeType = rawMime
+                            }
+                        }
                         var msgText = item.getCharSequence("text")?.toString()
                         val msgTime = item.getLong("time", 0L)
                         if (msgText.isNullOrBlank()) {
                             val cleanFallback = extractCleanFallbackText(text?.takeIf { it.isNotBlank() } ?: bigText?.takeIf { it.isNotBlank() }, senderName)
                             if (cleanFallback != null) {
                                 msgText = cleanFallback
-                            } else if (item.containsKey("dataUri") || item.containsKey("uri")) {
-                                val mime = item.getString("type") ?: item.getString("dataMimeType") ?: ""
+                            } else if (hasRawUri) {
+                                val mime = rawMime ?: ""
                                 msgText = when {
                                     mime.startsWith("image/") -> "Photo"
                                     mime.startsWith("video/") -> "Video"
@@ -217,6 +265,68 @@ object NotificationParser {
                     }
                 }
             }
+        }
+
+        if (!hasImageAttachment) {
+            try {
+                @Suppress("DEPRECATION")
+                val rawMessages = extras.getParcelableArray("android.messages")
+                if (rawMessages != null) {
+                    for (item in rawMessages) {
+                        if (item is Bundle) {
+                            val senderName = item.getCharSequence("sender")?.toString()
+                            if (isSelfName(senderName, selfName, extraSelfNames)) continue
+                            val nestedExtras = item.getBundle("extras")
+                            @Suppress("DEPRECATION")
+                            val hasRawUri = item.containsKey("dataUri") ||
+                                item.containsKey("uri") ||
+                                nestedExtras?.containsKey("dataUri") == true ||
+                                nestedExtras?.containsKey("uri") == true
+                            if (hasRawUri) {
+                                val rawMime = (item.getString("type")
+                                    ?: item.getString("dataMimeType")
+                                    ?: nestedExtras?.getString("type")
+                                    ?: nestedExtras?.getString("dataMimeType"))
+                                    ?.lowercase()?.trim()
+                                val isNonImage = rawMime != null && (rawMime.startsWith("audio/") || rawMime.startsWith("video/"))
+                                if (!isNonImage) {
+                                    hasImageAttachment = true
+                                    if (!rawMime.isNullOrBlank() && attachmentMimeType == null) {
+                                        attachmentMimeType = rawMime
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+        if (!hasImageAttachment) {
+            try {
+                val pages = Notification.WearableExtender(notification).pages
+                for (page in pages) {
+                    val pageExtras = page.extras
+                    if (pageExtras != null &&
+                        (pageExtras.containsKey(Notification.EXTRA_PICTURE) || pageExtras.containsKey("android.pictureIcon"))
+                    ) {
+                        hasImageAttachment = true
+                        if (attachmentMimeType == null) attachmentMimeType = "image/*"
+                        break
+                    }
+                    val pageStyle = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(page)
+                    val pageHasImgUri = pageStyle?.messages?.any { m ->
+                        val isSelf = m.person == null || isSelfName(m.person?.name?.toString(), selfName, extraSelfNames)
+                        val mime = m.dataMimeType?.lowercase()?.trim()
+                        !isSelf && m.dataUri != null && (mime.isNullOrBlank() || mime.startsWith("image/") || mime == "application/octet-stream")
+                    } == true
+                    if (pageHasImgUri) {
+                        hasImageAttachment = true
+                        if (attachmentMimeType == null) attachmentMimeType = "image/*"
+                        break
+                    }
+                }
+            } catch (_: Throwable) {}
         }
 
         // 0. Drop notifications that are not chat messages (progress bars, system/call notices),
@@ -301,7 +411,10 @@ object NotificationParser {
             selfName = selfName,
             isGroupConversation = explicitIsGroup,
             extraSelfNames = extraSelfNames,
-            extraPeopleNames = peopleListNames
+            extraPeopleNames = peopleListNames,
+            hasImageAttachment = hasImageAttachment,
+            attachmentMimeType = attachmentMimeType,
+            infoText = infoText
         )
 
         val parsedResults = parseRawData(raw)
@@ -820,7 +933,7 @@ object NotificationParser {
                 isSelfName(it.senderName, raw.selfName, raw.extraSelfNames) ||
                     isSelfName(it.conversationTitle, raw.selfName, raw.extraSelfNames)
             }
-            return assignCaptureOccurrences(raw, filteredResults)
+            return assignCaptureOccurrences(raw, propagateViewOnceFromExtras(raw, filteredResults))
         }
 
         // Case 2: Multi-line inbox updates (EXTRA_TEXT_LINES)
@@ -922,7 +1035,7 @@ object NotificationParser {
                 isSelfName(it.senderName, raw.selfName, raw.extraSelfNames) ||
                     isSelfName(it.conversationTitle, raw.selfName, raw.extraSelfNames)
             }
-            return assignCaptureOccurrences(raw, filteredResults)
+            return assignCaptureOccurrences(raw, propagateViewOnceFromExtras(raw, filteredResults))
         }
 
         // Case 3: Standard single notification
@@ -1117,7 +1230,7 @@ object NotificationParser {
             )
         )
 
-        return assignCaptureOccurrences(raw, results)
+        return assignCaptureOccurrences(raw, propagateViewOnceFromExtras(raw, results))
     }
 
     private fun parseSenderAndText(
@@ -1495,19 +1608,74 @@ object NotificationParser {
         return trimmed.contains("①") ||
             trimmed.contains("\u2460") ||
             trimmed.contains("1️⃣") ||
+            trimmed.contains("1\u20E3") ||
             lower.contains("view once") ||
+            lower.contains("view-once") ||
+            lower.contains("disappearing photo") ||
+            lower.contains("disappearing video") ||
             lower.contains("opened a photo") ||
-            lower.contains("opened a video")
+            lower.contains("opened a video") ||
+            lower.contains("sent a view once") ||
+            lower.contains("photo (view once)") ||
+            lower.contains("video (view once)")
+    }
+
+    private fun rawHasExplicitViewOnce(raw: RawNotificationData): Boolean {
+        return listOf(raw.text, raw.bigText, raw.subText, raw.summaryText, raw.infoText)
+            .any { !it.isNullOrBlank() && isExplicitViewOnceMarker(it) }
+    }
+
+    private fun isGenericMediaPlaceholder(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        return lower == "photo" ||
+            lower == "video" ||
+            lower == "attachment" ||
+            lower == "image" ||
+            lower == "sent a photo" ||
+            lower == "sent a video" ||
+            lower == "sent you a photo" ||
+            lower == "sent you a video" ||
+            lower == "shared a photo" ||
+            lower == "shared a video" ||
+            lower == "📷 photo" ||
+            lower == "🎥 video" ||
+            lower.startsWith("📷 ") ||
+            lower.startsWith("🎥 ")
+    }
+
+    private fun propagateViewOnceFromExtras(
+        raw: RawNotificationData,
+        entities: List<NotificationMessageEntity>
+    ): List<NotificationMessageEntity> {
+        if (entities.isEmpty() || !rawHasExplicitViewOnce(raw)) return entities
+        val isMultiBatch = raw.messagingStyleMessages.size > 1 || raw.textLines.size > 1
+        if (!isMultiBatch) {
+            return entities.map { entity ->
+                if (!NotificationMessageEntity.isDeletedNotice(entity.status, entity.mediaTypeHint, entity.messageText)) {
+                    entity.copy(isViewOnce = true)
+                } else {
+                    entity
+                }
+            }
+        }
+        val latestNonDeletedIdx = entities.indexOfLast {
+            !NotificationMessageEntity.isDeletedNotice(it.status, it.mediaTypeHint, it.messageText)
+        }
+        if (latestNonDeletedIdx < 0) return entities
+        val target = entities[latestNonDeletedIdx]
+        val isMediaOrAttachment = target.mediaTypeHint != NotificationMessageEntity.MEDIA_HINT_NONE ||
+            isGenericMediaPlaceholder(target.messageText) ||
+            raw.hasImageAttachment
+        if (!isMediaOrAttachment) return entities
+        return entities.mapIndexed { idx, entity ->
+            if (idx == latestNonDeletedIdx) entity.copy(isViewOnce = true) else entity
+        }
     }
 
     fun isViewOnceText(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
-        if (isExplicitViewOnceMarker(trimmed)) return true
-        return trimmed.equals("Photo", ignoreCase = true) ||
-            trimmed.equals("📷 Photo", ignoreCase = true) ||
-            trimmed.equals("Video", ignoreCase = true) ||
-            trimmed.equals("🎥 Video", ignoreCase = true)
+        return isExplicitViewOnceMarker(trimmed)
     }
 
     fun isReactionOrEmoji(text: String): Boolean {

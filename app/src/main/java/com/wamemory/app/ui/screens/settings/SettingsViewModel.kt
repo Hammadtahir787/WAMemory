@@ -11,6 +11,7 @@ import com.wamemory.app.data.local.dao.MediaStorageSummary
 import com.wamemory.app.data.local.dao.SmartVaultStats
 import com.wamemory.app.data.local.dao.VaultStorageBreakdown
 import com.wamemory.app.data.repository.AppSettings
+import com.wamemory.app.data.repository.VoiceNoteAccessStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -56,6 +57,27 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    private val _voiceNoteAccessStatus = MutableStateFlow(VoiceNoteAccessStatus())
+    val voiceNoteAccessStatus: StateFlow<VoiceNoteAccessStatus> = _voiceNoteAccessStatus.asStateFlow()
+
+    fun refreshVoiceNoteAccessStatus() {
+        viewModelScope.launch {
+            _voiceNoteAccessStatus.value = mediaRepo.getVoiceNoteAccessStatus()
+        }
+    }
+
+    fun addVoiceNotesFolderAndScan(uri: android.net.Uri, onResult: (Int) -> Unit) {
+        viewModelScope.launch {
+            val displayName = uri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/') ?: "WhatsApp Voice Notes"
+            mediaRepo.addFolderSubscription(uri, displayName)
+            val archived = mediaRepo.scanAndArchiveFolders(
+                targetMediaType = com.wamemory.app.data.local.entity.MediaFileEntity.TYPE_AUDIO
+            )
+            _voiceNoteAccessStatus.value = mediaRepo.getVoiceNoteAccessStatus()
+            onResult(archived)
+        }
+    }
 
     fun toggleBiometric(enabled: Boolean) {
         settingsRepo.setBiometricEnabled(enabled)

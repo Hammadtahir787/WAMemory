@@ -550,9 +550,13 @@ class NotificationRepository(
                 val isDistinctAuthoritative = existingHasAuthTimestamp && candidateHasAuthTimestamp && existingByCapture.timestamp != normalizedCandidate.timestamp
 
                 if (!isDistinctAuthoritative) {
-                    // A tagged MessagingStyle child has better source metadata than the
-                    // untagged summary representation of the same captured event.
-                    if (normalizedCandidate.notificationTag != null && existingByCapture.notificationTag == null) {
+                    val incomingIsDeletedNotice = isDeletionNoticeCandidate(normalizedCandidate)
+
+                    if (isViewOnceProtected(existingByCapture) && incomingIsDeletedNotice) {
+                        AppLog.i(TAG, "DIAGNOSTIC: Protected View Once row ${existingByCapture.id} from deleted notice overwrite")
+                    } else if (normalizedCandidate.notificationTag != null && existingByCapture.notificationTag == null) {
+                        val mergedVoPath = existingByCapture.viewOnceLocalPath ?: normalizedCandidate.viewOnceLocalPath
+                        val upgradedHint = resolveMergedMediaHint(existingByCapture.mediaTypeHint, normalizedCandidate.mediaTypeHint, mergedVoPath)
                         notificationDao.update(
                             existingByCapture.copy(
                                 timestamp = normalizedCandidate.timestamp,
@@ -560,15 +564,26 @@ class NotificationRepository(
                                 notificationTag = normalizedCandidate.notificationTag,
                                 postTimeMillis = normalizedCandidate.postTimeMillis,
                                 fingerprint = normalizedCandidate.fingerprint,
-                                thumbnailPath = normalizedCandidate.thumbnailPath ?: existingByCapture.thumbnailPath,
-                                mediaTypeHint = normalizedCandidate.mediaTypeHint ?: existingByCapture.mediaTypeHint
+                                thumbnailPath = existingByCapture.thumbnailPath ?: normalizedCandidate.thumbnailPath,
+                                viewOnceLocalPath = mergedVoPath,
+                                isViewOnce = existingByCapture.isViewOnce || normalizedCandidate.isViewOnce,
+                                mediaTypeHint = upgradedHint
                             )
                         )
-                    } else if (!normalizedCandidate.thumbnailPath.isNullOrBlank() && existingByCapture.thumbnailPath.isNullOrBlank()) {
-                        val upgradedHint = if (normalizedCandidate.mediaTypeHint != null && normalizedCandidate.mediaTypeHint != NotificationMessageEntity.MEDIA_HINT_NONE) {
-                            normalizedCandidate.mediaTypeHint
-                        } else existingByCapture.mediaTypeHint
-                        notificationDao.update(existingByCapture.copy(thumbnailPath = normalizedCandidate.thumbnailPath, mediaTypeHint = upgradedHint))
+                    } else if ((!normalizedCandidate.thumbnailPath.isNullOrBlank() && existingByCapture.thumbnailPath.isNullOrBlank()) ||
+                        (!normalizedCandidate.viewOnceLocalPath.isNullOrBlank() && existingByCapture.viewOnceLocalPath.isNullOrBlank()) ||
+                        (normalizedCandidate.isViewOnce && !existingByCapture.isViewOnce)
+                    ) {
+                        val mergedVoPath = existingByCapture.viewOnceLocalPath ?: normalizedCandidate.viewOnceLocalPath
+                        val upgradedHint = resolveMergedMediaHint(existingByCapture.mediaTypeHint, normalizedCandidate.mediaTypeHint, mergedVoPath)
+                        notificationDao.update(
+                            existingByCapture.copy(
+                                thumbnailPath = existingByCapture.thumbnailPath ?: normalizedCandidate.thumbnailPath,
+                                viewOnceLocalPath = mergedVoPath,
+                                isViewOnce = existingByCapture.isViewOnce || normalizedCandidate.isViewOnce,
+                                mediaTypeHint = upgradedHint
+                            )
+                        )
                     }
                     AppLog.i(TAG, "DIAGNOSTIC: Insert skipped reason=capture_event existingId=${existingByCapture.id}")
                     return existingByCapture.id
@@ -584,9 +599,7 @@ class NotificationRepository(
             }
 
             // Handle deleted message notice: preserve original message text and media, mark it as deleted by sender
-            val isDeletedNotice = candidate.status == NotificationMessageEntity.STATUS_DELETED_NOTICE ||
-                    candidate.messageText.contains("This message was deleted", ignoreCase = true) ||
-                    candidate.messageText.contains("You deleted this message", ignoreCase = true)
+            val isDeletedNotice = isDeletionNoticeCandidate(candidate)
 
             if (isDeletedNotice) {
                 val targetMessage = notificationDao.findRecentMessageForDeletionNotice(
@@ -599,12 +612,17 @@ class NotificationRepository(
                 )
 
                 if (targetMessage != null) {
-                    notificationDao.update(
-                        targetMessage.copy(
-                            status = NotificationMessageEntity.STATUS_DELETED_NOTICE
+                    if (isViewOnceProtected(targetMessage)) {
+                        // Never overwrite or remove View Once records or their locally archived previews on deletion notices.
+                        AppLog.i(TAG, "DIAGNOSTIC: Preserved View Once message ${targetMessage.id} untouched after deleted notice")
+                    } else {
+                        notificationDao.update(
+                            targetMessage.copy(
+                                status = NotificationMessageEntity.STATUS_DELETED_NOTICE
+                            )
                         )
-                    )
-                    AppLog.i(TAG, "DIAGNOSTIC: Preserved original message ${targetMessage.id} and marked as deleted by sender")
+                        AppLog.i(TAG, "DIAGNOSTIC: Preserved original message ${targetMessage.id} and marked as deleted by sender")
+                    }
                 }
             }
 
@@ -613,11 +631,21 @@ class NotificationRepository(
                 val existingByFp = notificationDao.findByFingerprint(candidate.fingerprint)
                 if (existingByFp != null) {
                     AppLog.i(TAG, "DIAGNOSTIC: DB Deduplicated by fingerprint -> existing id=${existingByFp.id}")
-                    if (!candidate.thumbnailPath.isNullOrBlank() && existingByFp.thumbnailPath.isNullOrBlank()) {
-                        val upgradedHint = if (candidate.mediaTypeHint != null && candidate.mediaTypeHint != NotificationMessageEntity.MEDIA_HINT_NONE) {
-                            candidate.mediaTypeHint
-                        } else existingByFp.mediaTypeHint
-                        notificationDao.update(existingByFp.copy(thumbnailPath = candidate.thumbnailPath, mediaTypeHint = upgradedHint))
+                    if (!(isViewOnceProtected(existingByFp) && isDeletedNotice) &&
+                        ((!candidate.thumbnailPath.isNullOrBlank() && existingByFp.thumbnailPath.isNullOrBlank()) ||
+                            (!candidate.viewOnceLocalPath.isNullOrBlank() && existingByFp.viewOnceLocalPath.isNullOrBlank()) ||
+                            (candidate.isViewOnce && !existingByFp.isViewOnce))
+                    ) {
+                        val mergedVoPath = existingByFp.viewOnceLocalPath ?: candidate.viewOnceLocalPath
+                        val upgradedHint = resolveMergedMediaHint(existingByFp.mediaTypeHint, candidate.mediaTypeHint, mergedVoPath)
+                        notificationDao.update(
+                            existingByFp.copy(
+                                thumbnailPath = existingByFp.thumbnailPath ?: candidate.thumbnailPath,
+                                viewOnceLocalPath = mergedVoPath,
+                                isViewOnce = existingByFp.isViewOnce || candidate.isViewOnce,
+                                mediaTypeHint = upgradedHint
+                            )
+                        )
                     }
                     return existingByFp.id
                 }
@@ -633,11 +661,21 @@ class NotificationRepository(
             )
             if (exactDuplicate != null) {
                 AppLog.i(TAG, "DIAGNOSTIC: DB Deduplicated by exact content match -> existing id=${exactDuplicate.id}")
-                if (!candidate.thumbnailPath.isNullOrBlank() && exactDuplicate.thumbnailPath.isNullOrBlank()) {
-                    val upgradedHint = if (candidate.mediaTypeHint != null && candidate.mediaTypeHint != NotificationMessageEntity.MEDIA_HINT_NONE) {
-                        candidate.mediaTypeHint
-                    } else exactDuplicate.mediaTypeHint
-                    notificationDao.update(exactDuplicate.copy(thumbnailPath = candidate.thumbnailPath, mediaTypeHint = upgradedHint))
+                if (!(isViewOnceProtected(exactDuplicate) && isDeletedNotice) &&
+                    ((!candidate.thumbnailPath.isNullOrBlank() && exactDuplicate.thumbnailPath.isNullOrBlank()) ||
+                        (!candidate.viewOnceLocalPath.isNullOrBlank() && exactDuplicate.viewOnceLocalPath.isNullOrBlank()) ||
+                        (candidate.isViewOnce && !exactDuplicate.isViewOnce))
+                ) {
+                    val mergedVoPath = exactDuplicate.viewOnceLocalPath ?: candidate.viewOnceLocalPath
+                    val upgradedHint = resolveMergedMediaHint(exactDuplicate.mediaTypeHint, candidate.mediaTypeHint, mergedVoPath)
+                    notificationDao.update(
+                        exactDuplicate.copy(
+                            thumbnailPath = exactDuplicate.thumbnailPath ?: candidate.thumbnailPath,
+                            viewOnceLocalPath = mergedVoPath,
+                            isViewOnce = exactDuplicate.isViewOnce || candidate.isViewOnce,
+                            mediaTypeHint = upgradedHint
+                        )
+                    )
                 }
                 return exactDuplicate.id
             }
@@ -663,6 +701,9 @@ class NotificationRepository(
             for (existing in matchingCandidates) {
                 if (isCorrelatedDuplicate(existing, candidate)) {
                     AppLog.i(TAG, "DIAGNOSTIC: DB Deduplicated correlated notification -> existing id=${existing.id}")
+                    if (isViewOnceProtected(existing) && isDeletedNotice) {
+                        return existing.id
+                    }
 
                     val isInstaPhotoUpgrade = existing.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
                             existing.messageText.equals("Photo", true) && !candidate.messageText.equals("Photo", true)
@@ -670,13 +711,12 @@ class NotificationRepository(
                             (existing.timestamp == existing.postTimeMillis && candidate.timestamp != candidate.postTimeMillis) ||
                             isInstaPhotoUpgrade
 
-                    val upgradedText = if (isInstaPhotoUpgrade) {
+                    val upgradedText = if (isInstaPhotoUpgrade && !isViewOnceProtected(existing)) {
                         candidate.messageText
                     } else existing.messageText
 
-                    val upgradedHint = if (candidate.mediaTypeHint != null && candidate.mediaTypeHint != NotificationMessageEntity.MEDIA_HINT_NONE) {
-                        candidate.mediaTypeHint
-                    } else existing.mediaTypeHint
+                    val mergedVoPath = existing.viewOnceLocalPath ?: candidate.viewOnceLocalPath
+                    val upgradedHint = resolveMergedMediaHint(existing.mediaTypeHint, candidate.mediaTypeHint, mergedVoPath)
 
                     val upgraded = existing.copy(
                         messageText = upgradedText,
@@ -685,9 +725,11 @@ class NotificationRepository(
                         notificationKey = if (candidateIsMoreAuthoritative) candidate.notificationKey else existing.notificationKey,
                         notificationTag = if (candidateIsMoreAuthoritative) candidate.notificationTag else existing.notificationTag,
                         fingerprint = if (candidateIsMoreAuthoritative) candidate.fingerprint else existing.fingerprint,
-                        thumbnailPath = candidate.thumbnailPath ?: existing.thumbnailPath,
+                        thumbnailPath = existing.thumbnailPath ?: candidate.thumbnailPath,
+                        viewOnceLocalPath = mergedVoPath,
                         mediaTypeHint = upgradedHint,
-                        isViewOnce = existing.isViewOnce || candidate.isViewOnce
+                        isViewOnce = existing.isViewOnce || candidate.isViewOnce,
+                        status = if (isViewOnceProtected(existing)) existing.status else existing.status
                     )
                     notificationDao.update(upgraded)
                     AppLog.i(TAG, "DIAGNOSTIC: Upgraded record ${existing.id} with authoritative metadata")
@@ -717,8 +759,20 @@ class NotificationRepository(
                         TAG,
                         "DIAGNOSTIC: DB Deduplicated replayed historical message -> existing id=${rangeMatch.id}, diff=${kotlin.math.abs(rangeMatch.timestamp - candidate.timestamp)}ms"
                     )
-                    if (!candidate.thumbnailPath.isNullOrBlank() && rangeMatch.thumbnailPath.isNullOrBlank()) {
-                        notificationDao.update(rangeMatch.copy(thumbnailPath = candidate.thumbnailPath))
+                    if (!(isViewOnceProtected(rangeMatch) && isDeletedNotice) &&
+                        ((!candidate.thumbnailPath.isNullOrBlank() && rangeMatch.thumbnailPath.isNullOrBlank()) ||
+                            (!candidate.viewOnceLocalPath.isNullOrBlank() && rangeMatch.viewOnceLocalPath.isNullOrBlank()))
+                    ) {
+                        val mergedVoPath = rangeMatch.viewOnceLocalPath ?: candidate.viewOnceLocalPath
+                        val upgradedHint = resolveMergedMediaHint(rangeMatch.mediaTypeHint, candidate.mediaTypeHint, mergedVoPath)
+                        notificationDao.update(
+                            rangeMatch.copy(
+                                thumbnailPath = rangeMatch.thumbnailPath ?: candidate.thumbnailPath,
+                                viewOnceLocalPath = mergedVoPath,
+                                isViewOnce = rangeMatch.isViewOnce || candidate.isViewOnce,
+                                mediaTypeHint = upgradedHint
+                            )
+                        )
                     }
                     return rangeMatch.id
                 }
@@ -738,15 +792,32 @@ class NotificationRepository(
                         latestExisting.timestamp > 0 &&
                         latestExisting.timestamp != latestExisting.postTimeMillis &&
                         timeDiff > 1_000L
-                    if (!bothDistinctAuthoritative &&
+                    val distinctViewOnce = (isViewOnceProtected(latestExisting) || isViewOnceProtected(candidate)) &&
+                        (timeDiff > 1_000L ||
+                            (!latestExisting.viewOnceLocalPath.isNullOrBlank() &&
+                                !candidate.viewOnceLocalPath.isNullOrBlank() &&
+                                latestExisting.viewOnceLocalPath != candidate.viewOnceLocalPath))
+                    if (!bothDistinctAuthoritative && !distinctViewOnce &&
                         (timeDiff < 20_000L || (latestExisting.postTimeMillis == candidate.postTimeMillis && latestExisting.messageText == candidate.messageText))
                     ) {
                         AppLog.i(
                             TAG,
                             "DIAGNOSTIC: DB Deduplicated batch history item -> existing id=${latestExisting.id}"
                         )
-                        if (!candidate.thumbnailPath.isNullOrBlank() && latestExisting.thumbnailPath.isNullOrBlank()) {
-                            notificationDao.update(latestExisting.copy(thumbnailPath = candidate.thumbnailPath))
+                        if (!(isViewOnceProtected(latestExisting) && isDeletedNotice) &&
+                            ((!candidate.thumbnailPath.isNullOrBlank() && latestExisting.thumbnailPath.isNullOrBlank()) ||
+                                (!candidate.viewOnceLocalPath.isNullOrBlank() && latestExisting.viewOnceLocalPath.isNullOrBlank()))
+                        ) {
+                            val mergedVoPath = latestExisting.viewOnceLocalPath ?: candidate.viewOnceLocalPath
+                            val upgradedHint = resolveMergedMediaHint(latestExisting.mediaTypeHint, candidate.mediaTypeHint, mergedVoPath)
+                            notificationDao.update(
+                                latestExisting.copy(
+                                    thumbnailPath = latestExisting.thumbnailPath ?: candidate.thumbnailPath,
+                                    viewOnceLocalPath = mergedVoPath,
+                                    isViewOnce = latestExisting.isViewOnce || candidate.isViewOnce,
+                                    mediaTypeHint = upgradedHint
+                                )
+                            )
                         }
                         return latestExisting.id
                     }
@@ -768,7 +839,8 @@ class NotificationRepository(
             }
             val isNewerTimestamp = resolvedPreExistingMax > 0L && candidate.timestamp > resolvedPreExistingMax
             val isEligibleForEdit = !isNewerTimestamp &&
-                    candidate.status != NotificationMessageEntity.STATUS_DELETED_NOTICE &&
+                    !isViewOnceProtected(candidate) &&
+                    !isDeletedNotice &&
                     candidate.status != NotificationMessageEntity.STATUS_PREVIEW_HIDDEN &&
                     candidate.status != NotificationMessageEntity.STATUS_CALL_LOG &&
                     !candidate.isHiddenPreview &&
@@ -799,6 +871,7 @@ class NotificationRepository(
                 } else Long.MAX_VALUE
                 val tooFastForRealEdit = postTimeElapsedMs in Long.MIN_VALUE until 3_000L
                 val originalIsMediaOrPlaceholder = originalMessage == null ||
+                        isViewOnceProtected(originalMessage) ||
                         originalMessage.isHiddenPreview ||
                         originalMessage.status == NotificationMessageEntity.STATUS_DELETED_NOTICE ||
                         originalMessage.status == NotificationMessageEntity.STATUS_PREVIEW_HIDDEN ||
@@ -1368,9 +1441,9 @@ class NotificationRepository(
             val allMessages = notificationDao.getAllMessagesForDeduplication()
             val toDelete = mutableSetOf<Long>()
 
-            // Step 1: Noise identification (preserve structured STATUS_CALL_LOG entries)
+            // Step 1: Noise identification (preserve structured STATUS_CALL_LOG and View Once entries)
             for (msg in allMessages) {
-                if (msg.status == NotificationMessageEntity.STATUS_CALL_LOG) continue
+                if (msg.status == NotificationMessageEntity.STATUS_CALL_LOG || isViewOnceProtected(msg)) continue
                 if (com.wamemory.app.service.NotificationParser.isNonMessageContent(msg.conversationTitle, msg.messageText) ||
                     msg.messageText.startsWith("Sending message", ignoreCase = true) ||
                     msg.messageText.startsWith("Sending file", ignoreCase = true)
@@ -1401,7 +1474,11 @@ class NotificationRepository(
 
                         val isDuplicate = isCorrelatedDuplicate(current, other)
                         if (isDuplicate) {
-                            val (retained, duplicate) = if (!other.notificationTag.isNullOrBlank() && current.notificationTag.isNullOrBlank()) {
+                            val (retained, duplicate) = if (!other.viewOnceLocalPath.isNullOrBlank() && current.viewOnceLocalPath.isNullOrBlank()) {
+                                Pair(other, current)
+                            } else if (!current.viewOnceLocalPath.isNullOrBlank() && other.viewOnceLocalPath.isNullOrBlank()) {
+                                Pair(current, other)
+                            } else if (!other.notificationTag.isNullOrBlank() && current.notificationTag.isNullOrBlank()) {
                                 Pair(other, current)
                             } else if (current.timestamp == current.postTimeMillis && other.timestamp != other.postTimeMillis) {
                                 Pair(other, current)
@@ -1444,8 +1521,23 @@ class NotificationRepository(
                             )
 
                             if (!dryRun) {
-                                if (!duplicate.thumbnailPath.isNullOrBlank() && retained.thumbnailPath.isNullOrBlank()) {
-                                    notificationDao.update(retained.copy(thumbnailPath = duplicate.thumbnailPath))
+                                val mergedThumb = retained.thumbnailPath ?: duplicate.thumbnailPath
+                                val mergedVoPath = retained.viewOnceLocalPath ?: duplicate.viewOnceLocalPath
+                                val mergedIsViewOnce = retained.isViewOnce || duplicate.isViewOnce
+                                val mergedHint = resolveMergedMediaHint(retained.mediaTypeHint, duplicate.mediaTypeHint, mergedVoPath)
+                                if (mergedThumb != retained.thumbnailPath ||
+                                    mergedVoPath != retained.viewOnceLocalPath ||
+                                    mergedIsViewOnce != retained.isViewOnce ||
+                                    mergedHint != retained.mediaTypeHint
+                                ) {
+                                    notificationDao.update(
+                                        retained.copy(
+                                            thumbnailPath = mergedThumb,
+                                            viewOnceLocalPath = mergedVoPath,
+                                            isViewOnce = mergedIsViewOnce,
+                                            mediaTypeHint = mergedHint
+                                        )
+                                    )
                                 }
                             }
 
@@ -1505,6 +1597,38 @@ class NotificationRepository(
     companion object {
         private const val TAG = "NotificationRepository"
 
+        internal fun isViewOnceProtected(entity: NotificationMessageEntity): Boolean {
+            return entity.isViewOnce ||
+                com.wamemory.app.service.NotificationParser.isExplicitViewOnceMarker(entity.messageText) ||
+                !entity.viewOnceLocalPath.isNullOrBlank()
+        }
+
+        internal fun isDeletionNoticeCandidate(entity: NotificationMessageEntity): Boolean {
+            return NotificationMessageEntity.isDeletedNotice(
+                status = entity.status,
+                mediaTypeHint = entity.mediaTypeHint,
+                text = entity.messageText
+            )
+        }
+
+        internal fun resolveMergedMediaHint(
+            existingHint: String?,
+            candidateHint: String?,
+            mergedViewOncePath: String?
+        ): String? {
+            if (!candidateHint.isNullOrBlank() && candidateHint != NotificationMessageEntity.MEDIA_HINT_NONE) {
+                return candidateHint
+            }
+            if (!existingHint.isNullOrBlank() && existingHint != NotificationMessageEntity.MEDIA_HINT_NONE) {
+                return existingHint
+            }
+            return if (!mergedViewOncePath.isNullOrBlank()) {
+                NotificationMessageEntity.MEDIA_HINT_PHOTO
+            } else {
+                existingHint ?: candidateHint
+            }
+        }
+
         /**
          * Converts raw user search input into an FTS4 prefix query (e.g. "hello wor" -> "hello* wor*")
          * when tokens are safe alphanumeric words >= 2 chars, returning null to fall back to LIKE
@@ -1559,6 +1683,14 @@ class NotificationRepository(
                 }
             }
 
+            // Distinct non-null View Once paths represent separate photos
+            if (!existing.viewOnceLocalPath.isNullOrBlank() &&
+                !candidate.viewOnceLocalPath.isNullOrBlank() &&
+                existing.viewOnceLocalPath != candidate.viewOnceLocalPath
+            ) {
+                return false
+            }
+
             // 1. Exact unique identity or exact timestamp match
             if (existing.fingerprint.isNotBlank() && existing.fingerprint == candidate.fingerprint) return true
             if (existing.captureFingerprint.isNotBlank() && existing.captureFingerprint == candidate.captureFingerprint) return true
@@ -1588,18 +1720,26 @@ class NotificationRepository(
             val postTimeDiff = kotlin.math.abs(existing.postTimeMillis - candidate.postTimeMillis)
             val timeDiff = kotlin.math.abs(existing.timestamp - candidate.timestamp)
 
-            // View Once protection: two separate View Once Photo/Video notifications must NEVER be collapsed
-            if ((existing.isViewOnce || candidate.isViewOnce) &&
-                existing.fingerprint != candidate.fingerprint &&
-                existing.captureFingerprint != candidate.captureFingerprint &&
-                (postTimeDiff > 3500L || (existing.timestamp > 0 && candidate.timestamp > 0 && existing.timestamp != candidate.timestamp))
-            ) {
-                return false
-            }
-
             val sameNotificationIdentity = existing.notificationId == candidate.notificationId &&
                     !existing.notificationTag.isNullOrBlank() &&
                     existing.notificationTag == candidate.notificationTag
+
+            // View Once protection: two separate View Once notifications must NEVER be collapsed.
+            // Allow progressive update correlation symmetrically ONLY when the same tagged notification
+            // updates within 15s and one row lacks viewOnceLocalPath while the other carries it,
+            // with a fallback timestamp or <= 1s jitter.
+            if (existing.isViewOnce || candidate.isViewOnce) {
+                val oneUnlinkedOneCaptured =
+                    existing.viewOnceLocalPath.isNullOrBlank() != candidate.viewOnceLocalPath.isNullOrBlank()
+                val existingUsesFallback = existing.timestamp == existing.postTimeMillis
+                val candidateUsesFallback = candidate.timestamp == candidate.postTimeMillis
+                return existing.isViewOnce &&
+                    candidate.isViewOnce &&
+                    sameNotificationIdentity &&
+                    postTimeDiff <= 15_000L &&
+                    oneUnlinkedOneCaptured &&
+                    (existingUsesFallback || candidateUsesFallback || timeDiff <= 1_000L)
+            }
 
             // 3. AUTHORITATIVE TIMESTAMP PROTECTION:
             // If BOTH records have distinct authoritative server timestamps (not fallback timestamps),

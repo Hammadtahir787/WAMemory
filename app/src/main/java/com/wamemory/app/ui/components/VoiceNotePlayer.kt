@@ -39,7 +39,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -54,6 +57,23 @@ import com.wamemory.app.ui.theme.TextPrimary
 import com.wamemory.app.util.DateFormatters
 import kotlinx.coroutines.delay
 import java.io.File
+import java.io.FileInputStream
+
+internal fun resolveAudioMimeHint(targetName: String, declaredMime: String): String? {
+    val lower = targetName.lowercase()
+    return when {
+        lower.endsWith(".opus") || lower.endsWith(".ogg") || lower.endsWith(".oga") -> MimeTypes.AUDIO_OGG
+        lower.endsWith(".m4a") || lower.endsWith(".mp4") -> MimeTypes.AUDIO_MP4
+        lower.endsWith(".aac") -> MimeTypes.AUDIO_AAC
+        lower.endsWith(".mp3") -> MimeTypes.AUDIO_MPEG
+        lower.endsWith(".wav") -> MimeTypes.AUDIO_WAV
+        lower.endsWith(".flac") -> MimeTypes.AUDIO_FLAC
+        declaredMime.equals("audio/opus", ignoreCase = true) ||
+            declaredMime.equals("audio/ogg", ignoreCase = true) -> MimeTypes.AUDIO_OGG
+        declaredMime.isNotBlank() && declaredMime != "audio/*" -> declaredMime
+        else -> null
+    }
+}
 
 /**
  * Audio/voice note player card powered by Media3 ExoPlayer (.opus, .ogg, .m4a, .aac, .mp3)
@@ -65,42 +85,123 @@ fun VoiceNotePlayer(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var isPlaying by remember(media.id, media.privateStoragePath) { mutableStateOf(false) }
-    var progress by remember(media.id, media.privateStoragePath) { mutableFloatStateOf(0f) }
-    var isUserSeeking by remember(media.id, media.privateStoragePath) { mutableStateOf(false) }
-    var seekProgress by remember(media.id, media.privateStoragePath) { mutableFloatStateOf(0f) }
-    var durationMs by remember(media.id, media.privateStoragePath) { mutableLongStateOf(0L) }
-    var durationText by remember(media.id, media.privateStoragePath) { mutableStateOf("0:00") }
-    var currentText by remember(media.id, media.privateStoragePath) { mutableStateOf("0:00") }
+    var isPlaying by remember(media.id, media.privateStoragePath, media.uriString) { mutableStateOf(false) }
+    var progress by remember(media.id, media.privateStoragePath, media.uriString) { mutableFloatStateOf(0f) }
+    var isUserSeeking by remember(media.id, media.privateStoragePath, media.uriString) { mutableStateOf(false) }
+    var seekProgress by remember(media.id, media.privateStoragePath, media.uriString) { mutableFloatStateOf(0f) }
+    var durationMs by remember(media.id, media.privateStoragePath, media.uriString) { mutableLongStateOf(0L) }
+    var durationText by remember(media.id, media.privateStoragePath, media.uriString) { mutableStateOf("0:00") }
+    var currentText by remember(media.id, media.privateStoragePath, media.uriString) { mutableStateOf("0:00") }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
 
-    val resolvedUri = remember(media.id, media.privateStoragePath, media.uriString) {
+    val localAudioFile = remember(media.id, media.privateStoragePath) {
         val path = media.privateStoragePath
-        val localFile = if (!path.isNullOrBlank()) File(path) else null
-        val targetName = localFile?.name ?: media.fileName
+        if (!path.isNullOrBlank()) File(path).takeIf { it.exists() && it.length() > 0L } else null
+    }
+
+    val resolvedUri = remember(media.id, media.privateStoragePath, media.uriString) {
+        val targetName = localAudioFile?.name ?: media.fileName
         if (com.wamemory.app.util.NotificationMediaExtractor.isNonAudioImagePath(targetName)) {
             null
         } else {
             when {
-                localFile != null && localFile.exists() && localFile.length() > 0L -> Uri.fromFile(localFile)
+                localAudioFile != null -> Uri.fromFile(localAudioFile)
                 media.uriString.isNotBlank() -> Uri.parse(media.uriString)
                 else -> null
             }
         }
     }
 
-    var isFileAccessible by remember(resolvedUri) { mutableStateOf(resolvedUri != null) }
+    val resolvedMimeHint = remember(media.id, media.fileName, media.mimeType, localAudioFile) {
+        val targetName = localAudioFile?.name ?: media.fileName
+        resolveAudioMimeHint(targetName, media.mimeType)
+    }
 
-    val exoPlayer = remember(resolvedUri) {
-        if (resolvedUri == null) null
+    var isFileAccessible by remember(resolvedUri) { mutableStateOf(resolvedUri != null) }
+    var useMediaPlayerFallback by remember(resolvedUri) { mutableStateOf(false) }
+    var autoPlayOnFallback by remember(resolvedUri) { mutableStateOf(false) }
+
+    val exoPlayer = remember(resolvedUri, resolvedMimeHint, useMediaPlayerFallback) {
+        if (resolvedUri == null || useMediaPlayerFallback) null
         else {
             try {
-                ExoPlayer.Builder(context).build().apply {
-                    setMediaItem(MediaItem.fromUri(resolvedUri))
-                    prepare()
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
+                    .build()
+                val mediaItem = MediaItem.Builder()
+                    .setUri(resolvedUri)
+                    .apply { if (resolvedMimeHint != null) setMimeType(resolvedMimeHint) }
+                    .build()
+                ExoPlayer.Builder(context)
+                    .setAudioAttributes(attrs, true)
+                    .build()
+                    .apply {
+                        setMediaItem(mediaItem)
+                        prepare()
+                    }
+            } catch (e: Exception) {
+                android.util.Log.w("VoiceNotePlayer", "ExoPlayer init failed; switching to MediaPlayer fallback: ${e.message}")
+                useMediaPlayerFallback = true
+                null
+            }
+        }
+    }
+
+    val fallbackMediaPlayer = remember(resolvedUri, useMediaPlayerFallback) {
+        if (resolvedUri == null || !useMediaPlayerFallback) null
+        else {
+            try {
+                android.media.MediaPlayer().apply {
+                    setAudioAttributes(
+                        android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    if (localAudioFile != null) {
+                        FileInputStream(localAudioFile).use { fis ->
+                            setDataSource(fis.fd)
+                        }
+                    } else {
+                        setDataSource(context, resolvedUri)
+                    }
+                    setOnPreparedListener { mp ->
+                        val dur = mp.duration.toLong()
+                        if (dur > 0L) {
+                            durationMs = dur
+                            durationText = formatDuration(dur)
+                        }
+                        isFileAccessible = true
+                        if (autoPlayOnFallback) {
+                            autoPlayOnFallback = false
+                            try {
+                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                                    mp.playbackParams = mp.playbackParams.setSpeed(playbackSpeed)
+                                }
+                                mp.start()
+                                isPlaying = true
+                            } catch (_: Exception) {
+                                isPlaying = false
+                            }
+                        }
+                    }
+                    setOnCompletionListener { mp ->
+                        try { mp.seekTo(0) } catch (_: Exception) {}
+                        isPlaying = false
+                        progress = 0f
+                        currentText = "0:00"
+                    }
+                    setOnErrorListener { _, what, extra ->
+                        android.util.Log.w("VoiceNotePlayer", "MediaPlayer fallback error what=$what extra=$extra")
+                        isFileAccessible = false
+                        isPlaying = false
+                        true
+                    }
+                    prepareAsync()
                 }
             } catch (e: Exception) {
-                android.util.Log.w("VoiceNotePlayer", "Cannot initialize ExoPlayer: ${e.message}")
+                android.util.Log.w("VoiceNotePlayer", "MediaPlayer fallback init failed: ${e.message}")
                 isFileAccessible = false
                 null
             }
@@ -133,9 +234,12 @@ fun VoiceNotePlayer(
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
-                    android.util.Log.w("VoiceNotePlayer", "ExoPlayer playback error: ${error.message}")
-                    isFileAccessible = false
+                    android.util.Log.w("VoiceNotePlayer", "ExoPlayer playback error (${error.errorCodeName}): ${error.message}; switching to MediaPlayer")
+                    if (exoPlayer.playWhenReady) {
+                        autoPlayOnFallback = true
+                    }
                     isPlaying = false
+                    useMediaPlayerFallback = true
                 }
             }
             exoPlayer.addListener(listener)
@@ -148,15 +252,39 @@ fun VoiceNotePlayer(
         }
     }
 
-    LaunchedEffect(exoPlayer, isPlaying, isUserSeeking) {
-        while (exoPlayer != null && isPlaying && !isUserSeeking) {
+    DisposableEffect(fallbackMediaPlayer) {
+        if (fallbackMediaPlayer == null) {
+            onDispose {}
+        } else {
+            onDispose {
+                try {
+                    if (fallbackMediaPlayer.isPlaying) fallbackMediaPlayer.stop()
+                } catch (_: Exception) {}
+                try {
+                    fallbackMediaPlayer.release()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    LaunchedEffect(exoPlayer, fallbackMediaPlayer, isPlaying, isUserSeeking) {
+        while (isPlaying && !isUserSeeking && (exoPlayer != null || fallbackMediaPlayer != null)) {
             try {
-                val dur = exoPlayer.duration.coerceAtLeast(1L)
-                val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
-                durationMs = dur
-                progress = (cur.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                currentText = formatDuration(cur)
-                durationText = formatDuration(dur)
+                if (exoPlayer != null) {
+                    val dur = exoPlayer.duration.coerceAtLeast(1L)
+                    val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    durationMs = dur
+                    progress = (cur.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                    currentText = formatDuration(cur)
+                    durationText = formatDuration(dur)
+                } else if (fallbackMediaPlayer != null) {
+                    val dur = fallbackMediaPlayer.duration.toLong().coerceAtLeast(1L)
+                    val cur = fallbackMediaPlayer.currentPosition.toLong().coerceAtLeast(0L)
+                    durationMs = dur
+                    progress = (cur.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                    currentText = formatDuration(cur)
+                    durationText = formatDuration(dur)
+                }
             } catch (_: Exception) {
                 isPlaying = false
             }
@@ -171,6 +299,8 @@ fun VoiceNotePlayer(
             "Unknown"
         }
     }
+
+    val hasActiveEngine = isFileAccessible && (exoPlayer != null || fallbackMediaPlayer != null)
 
     Column(
         modifier = modifier
@@ -187,21 +317,43 @@ fun VoiceNotePlayer(
                 modifier = Modifier
                     .size(42.dp)
                     .clip(CircleShape)
-                    .background(if (isFileAccessible && exoPlayer != null) TealAccent else CharcoalSurfaceVariant)
-                    .clickable(enabled = isFileAccessible && exoPlayer != null) {
-                        exoPlayer?.let { player ->
+                    .background(if (hasActiveEngine) TealAccent else CharcoalSurfaceVariant)
+                    .clickable(enabled = hasActiveEngine) {
+                        if (exoPlayer != null) {
                             try {
-                                if (player.isPlaying) {
-                                    player.pause()
+                                if (exoPlayer.isPlaying) {
+                                    exoPlayer.pause()
                                 } else {
-                                    if (player.playbackState == Player.STATE_ENDED) {
-                                        player.seekTo(0L)
+                                    if (exoPlayer.playbackState == Player.STATE_IDLE) {
+                                        exoPlayer.prepare()
+                                    } else if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                                        exoPlayer.seekTo(0L)
                                     }
-                                    player.setPlaybackSpeed(playbackSpeed)
-                                    player.play()
+                                    exoPlayer.setPlaybackSpeed(playbackSpeed)
+                                    exoPlayer.playWhenReady = true
+                                    exoPlayer.play()
                                 }
                             } catch (_: Exception) {
                                 isPlaying = false
+                                useMediaPlayerFallback = true
+                            }
+                        } else if (fallbackMediaPlayer != null) {
+                            try {
+                                if (fallbackMediaPlayer.isPlaying) {
+                                    fallbackMediaPlayer.pause()
+                                    isPlaying = false
+                                } else {
+                                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                                        try {
+                                            fallbackMediaPlayer.playbackParams = fallbackMediaPlayer.playbackParams.setSpeed(playbackSpeed)
+                                        } catch (_: Exception) {}
+                                    }
+                                    fallbackMediaPlayer.start()
+                                    isPlaying = true
+                                }
+                            } catch (_: Exception) {
+                                isPlaying = false
+                                isFileAccessible = false
                             }
                         }
                     },
@@ -209,12 +361,12 @@ fun VoiceNotePlayer(
             ) {
                 Icon(
                     imageVector = when {
-                        !isFileAccessible || exoPlayer == null -> Icons.Default.WarningAmber
+                        !hasActiveEngine -> Icons.Default.WarningAmber
                         isPlaying -> Icons.Default.Pause
                         else -> Icons.Default.PlayArrow
                     },
                     contentDescription = if (isPlaying) "Pause" else "Play",
-                    tint = if (isFileAccessible && exoPlayer != null) CharcoalDarkest else TextMuted,
+                    tint = if (hasActiveEngine) CharcoalDarkest else TextMuted,
                     modifier = Modifier.size(24.dp)
                 )
             }
@@ -235,7 +387,7 @@ fun VoiceNotePlayer(
                         maxLines = 1,
                         modifier = Modifier.weight(1f)
                     )
-                    if (isFileAccessible && exoPlayer != null) {
+                    if (hasActiveEngine) {
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = when (playbackSpeed) {
@@ -256,7 +408,10 @@ fun VoiceNotePlayer(
                                         else -> 1.0f
                                     }
                                     try {
-                                        exoPlayer.setPlaybackSpeed(playbackSpeed)
+                                        exoPlayer?.setPlaybackSpeed(playbackSpeed)
+                                        if (fallbackMediaPlayer != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                                            fallbackMediaPlayer.playbackParams = fallbackMediaPlayer.playbackParams.setSpeed(playbackSpeed)
+                                        }
                                     } catch (_: Exception) {}
                                 }
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -264,7 +419,7 @@ fun VoiceNotePlayer(
                     }
                 }
 
-                if (!isFileAccessible || exoPlayer == null) {
+                if (!hasActiveEngine) {
                     Text(
                         text = "Audio file is missing or inaccessible",
                         fontSize = 11.sp,
@@ -276,14 +431,15 @@ fun VoiceNotePlayer(
                         onValueChange = { newPos ->
                             isUserSeeking = true
                             seekProgress = newPos
-                            val dur = if (durationMs > 0L) durationMs else exoPlayer.duration.coerceAtLeast(0L)
+                            val dur = if (durationMs > 0L) durationMs else (exoPlayer?.duration ?: fallbackMediaPlayer?.duration?.toLong() ?: 0L).coerceAtLeast(0L)
                             currentText = formatDuration((newPos * dur).toLong())
                         },
                         onValueChangeFinished = {
                             try {
-                                val dur = if (durationMs > 0L) durationMs else exoPlayer.duration.coerceAtLeast(0L)
+                                val dur = if (durationMs > 0L) durationMs else (exoPlayer?.duration ?: fallbackMediaPlayer?.duration?.toLong() ?: 0L).coerceAtLeast(0L)
                                 val targetMs = (seekProgress * dur).toLong()
-                                exoPlayer.seekTo(targetMs)
+                                exoPlayer?.seekTo(targetMs)
+                                fallbackMediaPlayer?.seekTo(targetMs.toInt())
                                 progress = seekProgress
                                 currentText = formatDuration(targetMs)
                             } catch (_: Exception) {}

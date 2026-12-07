@@ -71,6 +71,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.SubcomposeAsyncImage
 import com.wamemory.app.data.local.entity.NotificationMessageEntity
+import com.wamemory.app.service.NotificationParser
+import com.wamemory.app.util.NotificationMediaExtractor
 import com.wamemory.app.ui.theme.CharcoalBorder
 import com.wamemory.app.ui.theme.CharcoalDarkest
 import com.wamemory.app.ui.theme.CharcoalSurface
@@ -87,6 +89,31 @@ import java.io.File
 
 import android.net.Uri
 import com.wamemory.app.data.local.entity.MediaFileEntity
+
+sealed class ViewOnceDisplayState {
+    data class Captured(val file: File) : ViewOnceDisplayState()
+    data class Fallback(val mediaLabel: String) : ViewOnceDisplayState()
+}
+
+fun resolveViewOnceDisplayState(
+    message: NotificationMessageEntity,
+    fileExistsOverride: ((File) -> Boolean)? = null
+): ViewOnceDisplayState {
+    val voPath = message.viewOnceLocalPath
+    if (!voPath.isNullOrBlank() &&
+        !NotificationMediaExtractor.isInvalidViewOncePreviewPath(voPath)
+    ) {
+        val file = File(voPath)
+        val exists = fileExistsOverride?.invoke(file) ?: (file.exists() && file.length() > 0L)
+        if (exists) {
+            return ViewOnceDisplayState.Captured(file)
+        }
+    }
+    val isVideo = message.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_VIDEO ||
+        message.messageText.contains("video", ignoreCase = true)
+    val mediaLabel = if (isVideo) "View Once video" else "View Once photo"
+    return ViewOnceDisplayState.Fallback(mediaLabel)
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -112,8 +139,7 @@ fun MessageBubble(
     }
 
     val isViewOnceMessage = message.isViewOnce ||
-        message.messageText.contains("①") ||
-        message.messageText.contains("view once", ignoreCase = true)
+        NotificationParser.isExplicitViewOnceMarker(message.messageText)
 
     val isSelf = remember(message.senderName) {
         message.senderName.equals("You", ignoreCase = true) ||
@@ -125,16 +151,37 @@ fun MessageBubble(
     val isMissedCall = isCallLog && NotificationMessageEntity.isMissedCallText(message.messageText)
     val isVideoCall = isCallLog && message.messageText.contains("video", ignoreCase = true)
 
-    val thumbnailFile = remember(message.thumbnailPath) {
-        if (!message.thumbnailPath.isNullOrBlank()) {
+    val viewOnceDisplayState = remember(
+        message.id,
+        message.viewOnceLocalPath,
+        message.mediaTypeHint,
+        message.messageText,
+        isViewOnceMessage
+    ) {
+        if (isViewOnceMessage) resolveViewOnceDisplayState(message) else null
+    }
+
+    val thumbnailFile = remember(message.thumbnailPath, isViewOnceMessage) {
+        if (isViewOnceMessage || message.thumbnailPath.isNullOrBlank()) {
+            null
+        } else {
             val f = File(message.thumbnailPath)
             if (f.exists() && f.length() > 0L) {
-                if (com.wamemory.app.util.NotificationMediaExtractor.isAvatarOrDpPath(f.name)) {
+                if (NotificationMediaExtractor.isAvatarOrDpPath(f.name) ||
+                    NotificationMediaExtractor.isAvatarOrDpPath(f.absolutePath)
+                ) {
                     try { f.delete() } catch (_: Exception) {}
                     null
                 } else f
             } else null
-        } else null
+        }
+    }
+
+    // For View Once messages, strictly use viewOnceDisplayState (never fall back to thumbnail/DP)
+    val resolvedMediaFile = if (isViewOnceMessage) {
+        (viewOnceDisplayState as? ViewOnceDisplayState.Captured)?.file
+    } else {
+        thumbnailFile
     }
 
     val isAudioHint = message.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_VOICE ||
@@ -257,7 +304,7 @@ fun MessageBubble(
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                text = "View Once Notification",
+                                text = "View Once",
                                 color = Color(0xFFF59E0B),
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold
@@ -298,120 +345,183 @@ fun MessageBubble(
             Spacer(modifier = Modifier.height(4.dp))
 
             // Thumbnail / Media Preview with accessible description
-            if (message.mediaTypeHint != null && message.mediaTypeHint != NotificationMessageEntity.MEDIA_HINT_NONE) {
-                val playableAudioFile = if (isAudioHint && thumbnailFile != null &&
-                    com.wamemory.app.util.NotificationMediaExtractor.isPlayableAudioPath(thumbnailFile.name)
-                ) {
-                    thumbnailFile
-                } else null
-                if (isAudioHint && playableAudioFile != null) {
-                    val audioEntity = remember(playableAudioFile) {
-                        MediaFileEntity(
-                            id = 0L,
-                            uriString = Uri.fromFile(playableAudioFile).toString(),
-                            fileName = playableAudioFile.name,
-                            mimeType = "audio/*",
-                            fileSizeBytes = playableAudioFile.length(),
-                            dateAddedMillis = playableAudioFile.lastModified(),
-                            mediaType = MediaFileEntity.TYPE_AUDIO,
-                            isArchivedToPrivate = true,
-                            privateStoragePath = playableAudioFile.absolutePath,
-                            checksumSha256 = ""
-                        )
-                    }
-                    VoiceNotePlayer(
-                        media = audioEntity,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp)
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                } else if (!isAudioHint && thumbnailFile != null) {
-                    val isVideo = message.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_VIDEO
-                    val imageRequest = remember(thumbnailFile, message.id) {
-                        coil.request.ImageRequest.Builder(context)
-                            .data(thumbnailFile)
-                            .memoryCacheKey("msg_${message.id}_${thumbnailFile.name}")
-                            .diskCacheKey("msg_${message.id}_${thumbnailFile.name}")
-                            .crossfade(true)
-                            .build()
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 200.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(CharcoalSurfaceVariant)
-                            .clickable {
-                                if (isVideo) {
-                                    onPlayVideo?.invoke(message, thumbnailFile)
-                                } else {
-                                    onViewImage?.invoke(message, thumbnailFile)
-                                }
+            if (isViewOnceMessage || (message.mediaTypeHint != null && message.mediaTypeHint != NotificationMessageEntity.MEDIA_HINT_NONE)) {
+                if (isViewOnceMessage) {
+                    when (val voState = viewOnceDisplayState) {
+                        is ViewOnceDisplayState.Captured -> {
+                            val capturedFile = voState.file
+                            val imageRequest = remember(capturedFile, message.id) {
+                                coil.request.ImageRequest.Builder(context)
+                                    .data(capturedFile)
+                                    .memoryCacheKey("msg_${message.id}_${capturedFile.name}")
+                                    .diskCacheKey("msg_${message.id}_${capturedFile.name}")
+                                    .crossfade(true)
+                                    .build()
                             }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 200.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(CharcoalSurfaceVariant)
+                                    .clickable {
+                                        onViewImage?.invoke(message, capturedFile)
+                                    }
+                            ) {
+                                SubcomposeAsyncImage(
+                                    model = imageRequest,
+                                    contentDescription = "Media preview for View Once",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 200.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                    loading = {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(100.dp)
+                                                .background(CharcoalSurfaceVariant),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text("Loading media...", fontSize = 11.sp, color = TextMuted)
+                                        }
+                                    },
+                                    error = {
+                                        ViewOnceMetadataPlaceholder(
+                                            mediaTypeHint = message.mediaTypeHint,
+                                            messageText = message.messageText
+                                        )
+                                    }
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+                        is ViewOnceDisplayState.Fallback, null -> {
+                            val fallbackLabel = (voState as? ViewOnceDisplayState.Fallback)?.mediaLabel
+                            ViewOnceMetadataPlaceholder(
+                                mediaTypeHint = message.mediaTypeHint,
+                                messageText = message.messageText,
+                                mediaLabelOverride = fallbackLabel
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+                    }
+                } else {
+                    val playableAudioFile = if (isAudioHint && resolvedMediaFile != null &&
+                        NotificationMediaExtractor.isPlayableAudioPath(resolvedMediaFile.name)
                     ) {
-                        SubcomposeAsyncImage(
-                            model = imageRequest,
-                            contentDescription = "Media preview for ${message.mediaTypeHint}",
-                            contentScale = ContentScale.Crop,
+                        resolvedMediaFile
+                    } else null
+                    if (isAudioHint && playableAudioFile != null) {
+                        val audioEntity = remember(playableAudioFile) {
+                            MediaFileEntity(
+                                id = 0L,
+                                uriString = Uri.fromFile(playableAudioFile).toString(),
+                                fileName = playableAudioFile.name,
+                                mimeType = "audio/*",
+                                fileSizeBytes = playableAudioFile.length(),
+                                dateAddedMillis = playableAudioFile.lastModified(),
+                                mediaType = MediaFileEntity.TYPE_AUDIO,
+                                isArchivedToPrivate = true,
+                                privateStoragePath = playableAudioFile.absolutePath,
+                                checksumSha256 = ""
+                            )
+                        }
+                        VoiceNotePlayer(
+                            media = audioEntity,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    } else if (!isAudioHint && resolvedMediaFile != null) {
+                        val isVideo = message.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_VIDEO
+                        val imageRequest = remember(resolvedMediaFile, message.id) {
+                            coil.request.ImageRequest.Builder(context)
+                                .data(resolvedMediaFile)
+                                .memoryCacheKey("msg_${message.id}_${resolvedMediaFile.name}")
+                                .diskCacheKey("msg_${message.id}_${resolvedMediaFile.name}")
+                                .crossfade(true)
+                                .build()
+                        }
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(max = 200.dp)
-                                .clip(RoundedCornerShape(8.dp)),
-                            loading = {
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(CharcoalSurfaceVariant)
+                                .clickable {
+                                    if (isVideo) {
+                                        onPlayVideo?.invoke(message, resolvedMediaFile)
+                                    } else {
+                                        onViewImage?.invoke(message, resolvedMediaFile)
+                                    }
+                                }
+                        ) {
+                            SubcomposeAsyncImage(
+                                model = imageRequest,
+                                contentDescription = "Media preview for ${message.mediaTypeHint ?: "Media"}",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 200.dp)
+                                    .clip(RoundedCornerShape(8.dp)),
+                                loading = {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(100.dp)
+                                            .background(CharcoalSurfaceVariant),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text("Loading media...", fontSize = 11.sp, color = TextMuted)
+                                    }
+                                },
+                                error = {
+                                    MediaUnavailableTag(
+                                        hint = message.mediaTypeHint ?: NotificationMessageEntity.MEDIA_HINT_PHOTO,
+                                        messageText = message.messageText,
+                                        isViewOnce = false
+                                    )
+                                }
+                            )
+
+                            if (isVideo) {
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(100.dp)
-                                        .background(CharcoalSurfaceVariant),
+                                        .align(Alignment.Center)
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(24.dp))
+                                        .background(Color.Black.copy(alpha = 0.65f))
+                                        .clickable { onPlayVideo?.invoke(message, resolvedMediaFile) },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text("Loading media...", fontSize = 11.sp, color = TextMuted)
+                                    Icon(
+                                        imageVector = Icons.Default.PlayArrow,
+                                        contentDescription = "Video play action",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(28.dp)
+                                    )
                                 }
-                            },
-                            error = {
-                                MediaUnavailableTag(
-                                    hint = message.mediaTypeHint,
-                                    messageText = message.messageText,
-                                    isViewOnce = isViewOnceMessage
-                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                    } else {
+                        MediaUnavailableTag(
+                            hint = message.mediaTypeHint ?: NotificationMessageEntity.MEDIA_HINT_NONE,
+                            messageText = message.messageText,
+                            isViewOnce = false,
+                            onClick = when (message.mediaTypeHint) {
+                                NotificationMessageEntity.MEDIA_HINT_VIDEO -> onPlayVideo?.let { cb -> { cb(message, null) } }
+                                NotificationMessageEntity.MEDIA_HINT_PHOTO -> onViewImage?.let { cb -> { cb(message, null) } }
+                                NotificationMessageEntity.MEDIA_HINT_VOICE,
+                                NotificationMessageEntity.MEDIA_HINT_AUDIO -> onPlayAudio?.let { cb -> { cb(message, null) } }
+                                else -> null
                             }
                         )
-
-                        if (isVideo) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .size(48.dp)
-                                    .clip(RoundedCornerShape(24.dp))
-                                    .background(Color.Black.copy(alpha = 0.65f))
-                                    .clickable { onPlayVideo?.invoke(message, thumbnailFile) },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.PlayArrow,
-                                    contentDescription = "Video play action",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
-                        }
+                        Spacer(modifier = Modifier.height(6.dp))
                     }
-                    Spacer(modifier = Modifier.height(6.dp))
-                } else {
-                    MediaUnavailableTag(
-                        hint = message.mediaTypeHint,
-                        messageText = message.messageText,
-                        isViewOnce = isViewOnceMessage,
-                        onClick = when (message.mediaTypeHint) {
-                            NotificationMessageEntity.MEDIA_HINT_VIDEO -> onPlayVideo?.let { cb -> { cb(message, null) } }
-                            NotificationMessageEntity.MEDIA_HINT_PHOTO -> onViewImage?.let { cb -> { cb(message, null) } }
-                            NotificationMessageEntity.MEDIA_HINT_VOICE,
-                            NotificationMessageEntity.MEDIA_HINT_AUDIO -> onPlayAudio?.let { cb -> { cb(message, null) } }
-                            else -> null
-                        }
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
                 }
             }
 
@@ -722,13 +832,58 @@ fun MessageBubble(
 }
 
 @Composable
+private fun ViewOnceMetadataPlaceholder(
+    mediaTypeHint: String?,
+    messageText: String,
+    mediaLabelOverride: String? = null
+) {
+    val amber = Color(0xFFF59E0B)
+    val mediaLabel = mediaLabelOverride ?: when {
+        mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_VIDEO ||
+            messageText.contains("video", ignoreCase = true) -> "View Once video"
+        else -> "View Once photo"
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(amber.copy(alpha = 0.08f))
+            .border(0.75.dp, amber.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Default.VisibilityOff,
+                contentDescription = "$mediaLabel hidden preview",
+                tint = amber,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "$mediaLabel — preview hidden by WhatsApp",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = amber
+            )
+        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = "Sender, timestamp, and View Once record stay saved even if deleted.",
+            fontSize = 11.sp,
+            color = TextSecondary,
+            lineHeight = 15.sp
+        )
+    }
+}
+
+@Composable
 private fun MediaUnavailableTag(
     hint: String,
     messageText: String = "",
     isViewOnce: Boolean = false,
     onClick: (() -> Unit)? = null
 ) {
-    val effectiveViewOnce = isViewOnce || messageText.contains("①") || messageText.contains("view once", ignoreCase = true)
+    val effectiveViewOnce = isViewOnce || NotificationParser.isExplicitViewOnceMarker(messageText)
     val (label, icon) = when {
         effectiveViewOnce -> Pair(
             if (onClick != null) "View Once Notification (tap to check preview)" else "View Once Notification (preview unavailable)",

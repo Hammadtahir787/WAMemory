@@ -23,6 +23,7 @@ import androidx.room.PrimaryKey
         // Keep it unique as well so a replayed callback cannot insert a second row when
         // Android changes the notification payload shape between deliveries.
         Index(value = ["captureFingerprint"], unique = true),
+        Index(value = ["isViewOnce"]),
         Index(value = ["isProtected"]),
         Index(value = ["isProtected", "protectedAt"])
     ]
@@ -55,6 +56,7 @@ data class NotificationMessageEntity(
     val thumbnailPath: String? = null,
     val conversationId: String = "",
     val isViewOnce: Boolean = false,
+    val viewOnceLocalPath: String? = null,
     val isProtected: Boolean = false,
     val protectedAt: Long? = null
 ) {

@@ -473,4 +473,19 @@ class DatabaseMigrationTest {
         assertTrue(fakeDb.executedSql.any { it.contains("index_media_files_isProtected") })
         assertTrue(fakeDb.executedSql.any { it.contains("index_media_files_isProtected_protectedAt") })
     }
+
+    @Test
+    fun migration10To11_addsViewOnceLocalPathColumnAndIndexPreservingAllRows() {
+        val existingRows = mutableListOf(
+            V1Row(1L, "com.whatsapp", "Dani", "Dani", "① Sent a photo", 1000L, "k_vo", 1000L),
+            V1Row(2L, "com.whatsapp", "Alice", "Alice", "Hello", 2000L, "k_txt", 2000L)
+        )
+        val fakeDb = FakeSupportSQLiteDatabase(existingRows)
+
+        WAMemoryDatabase.MIGRATION_10_11.migrate(fakeDb.createProxy())
+
+        assertEquals(2, existingRows.size)
+        assertTrue(fakeDb.executedSql.any { it.contains("ALTER TABLE notification_messages ADD COLUMN viewOnceLocalPath TEXT DEFAULT NULL") })
+        assertTrue(fakeDb.executedSql.any { it.contains("index_notification_messages_isViewOnce") })
+    }
 }

@@ -255,6 +255,7 @@ class NotificationDeduplicationLogicTest {
             conversationTitle: String?
         ): NotificationMessageEntity? {
             return messages.filter {
+                !it.isViewOnce &&
                 (it.mediaTypeHint == "PHOTO" && mediaType == "IMAGE" ||
                  it.mediaTypeHint == "VIDEO" && mediaType == "VIDEO" ||
                  it.mediaTypeHint in listOf("VOICE", "AUDIO") && mediaType == "AUDIO" ||
@@ -273,6 +274,9 @@ class NotificationDeduplicationLogicTest {
         override suspend fun getAllLinkedThumbnailPaths(): List<String> =
             messages.mapNotNull { it.thumbnailPath }
 
+        override suspend fun getAllLinkedViewOncePaths(): List<String> =
+            messages.mapNotNull { it.viewOnceLocalPath?.takeIf { p -> p.isNotBlank() } }
+
         override suspend fun getUnlinkedMediaNotifications(limit: Int): List<NotificationMessageEntity> =
             messages.filter {
                 (it.mediaTypeHint in listOf("PHOTO", "VIDEO", "VOICE", "AUDIO") || it.status == NotificationMessageEntity.STATUS_DELETED_NOTICE) &&
@@ -283,8 +287,21 @@ class NotificationDeduplicationLogicTest {
             mediaType: String,
             minTime: Long,
             maxTime: Long
-        ): Int = messages.filter {
-            it.thumbnailPath.isNullOrBlank() && it.timestamp in minTime..maxTime
+        ): Int = messages.filter { msg ->
+            val notSelf = !msg.senderName.equals("You", ignoreCase = true) && !msg.senderName.equals("Me", ignoreCase = true)
+            val alreadyCapturedVo = msg.isViewOnce && !msg.viewOnceLocalPath.isNullOrBlank()
+            val unlinkedThumb = msg.thumbnailPath.isNullOrBlank() ||
+                msg.thumbnailPath.endsWith("_icon.webp") ||
+                msg.thumbnailPath.endsWith("_large_icon_big.webp")
+            val matchesType = when (mediaType) {
+                "IMAGE" -> (msg.mediaTypeHint == "PHOTO" && unlinkedThumb) ||
+                    (msg.isViewOnce && msg.viewOnceLocalPath.isNullOrBlank() &&
+                        (msg.mediaTypeHint == "PHOTO" || msg.mediaTypeHint == null || msg.mediaTypeHint == "NONE"))
+                "VIDEO" -> msg.mediaTypeHint == "VIDEO" && unlinkedThumb
+                "AUDIO" -> msg.mediaTypeHint in listOf("VOICE", "AUDIO") && unlinkedThumb
+                else -> false
+            }
+            notSelf && !alreadyCapturedVo && matchesType && msg.timestamp in minTime..maxTime
         }.map { it.conversationId }.distinct().size
 
         override suspend fun getMessagesWithThumbnails(): List<NotificationMessageEntity> =
@@ -295,6 +312,20 @@ class NotificationDeduplicationLogicTest {
             for (i in messages.indices) {
                 if (messages[i].id in ids) {
                     messages[i] = messages[i].copy(thumbnailPath = null)
+                    count++
+                }
+            }
+            return count
+        }
+
+        override suspend fun getViewOnceMessagesWithLocalPath(): List<NotificationMessageEntity> =
+            messages.filter { it.isViewOnce && !it.viewOnceLocalPath.isNullOrBlank() }
+
+        override suspend fun clearViewOnceLocalPathByIds(ids: List<Long>): Int {
+            var count = 0
+            for (i in messages.indices) {
+                if (messages[i].id in ids) {
+                    messages[i] = messages[i].copy(viewOnceLocalPath = null)
                     count++
                 }
             }
@@ -3971,5 +4002,203 @@ class NotificationDeduplicationLogicTest {
             NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_INSTAGRAM, false, "sara_k"),
             msgSara.conversationId
         )
+    }
+
+    @Test
+    fun viewOnceMessage_withLocalPath_isNeverOverwrittenOrRemovedBySubsequentDeletedNotice() = runTest {
+        val fakeDao = FakeNotificationDao()
+        val repository = NotificationRepository(fakeDao)
+        val baseTime = 1_760_500_000_000L
+
+        val viewOnceEntity = NotificationMessageEntity(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            conversationTitle = "Dani",
+            senderName = "Dani",
+            messageText = "① Sent a photo",
+            timestamp = baseTime,
+            postTimeMillis = baseTime,
+            mediaTypeHint = NotificationMessageEntity.MEDIA_HINT_PHOTO,
+            status = NotificationMessageEntity.STATUS_CAPTURED,
+            isViewOnce = true,
+            viewOnceLocalPath = "/data/user/0/com.wamemory.app/files/view_once/vo_com_whatsapp_1760500000000_abcd.jpg",
+            notificationKey = "0|com.whatsapp|1|null|100",
+            fingerprint = "fp_vo_1"
+        )
+
+        val savedIds = repository.saveNotifications(listOf(viewOnceEntity))
+        assertEquals(1, savedIds.size)
+        assertTrue(savedIds[0] > 0L)
+
+        // Subsequent "This message was deleted" arrives for the exact same chat and timestamp
+        val deletedNotice = NotificationMessageEntity(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            conversationTitle = "Dani",
+            senderName = "Dani",
+            messageText = "This message was deleted",
+            timestamp = baseTime,
+            postTimeMillis = baseTime + 2_000L,
+            status = NotificationMessageEntity.STATUS_DELETED_NOTICE,
+            isViewOnce = false,
+            notificationKey = "0|com.whatsapp|1|null|100",
+            fingerprint = "fp_del_1"
+        )
+        repository.saveNotifications(listOf(deletedNotice))
+
+        // The View Once row must remain untouched with its original status, flag, text, and local preview path
+        val preserved = fakeDao.messages.firstOrNull { it.id == savedIds[0] }
+        assertNotNull(preserved)
+        assertTrue(preserved!!.isViewOnce)
+        assertEquals(NotificationMessageEntity.STATUS_CAPTURED, preserved.status)
+        assertEquals("① Sent a photo", preserved.messageText)
+        assertEquals(
+            "/data/user/0/com.wamemory.app/files/view_once/vo_com_whatsapp_1760500000000_abcd.jpg",
+            preserved.viewOnceLocalPath
+        )
+    }
+
+    @Test
+    fun viewOnceProgressiveUpdate_attachesLocalPathToExistingRecordWhileKeepingDistinctNotificationsSeparate() = runTest {
+        val baseTime = 1_760_600_000_000L
+        val convId = NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_WHATSAPP, false, "Dani")
+
+        // 1. Initial hintless View Once notification ("①") arrives without attachment using fallback postTime
+        val initialVo = NotificationMessageEntity(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            conversationTitle = "Dani",
+            senderName = "Dani",
+            messageText = "①",
+            timestamp = baseTime,
+            postTimeMillis = baseTime,
+            notificationKey = "0|com.whatsapp|1|chat_dani|1000",
+            notificationId = 1,
+            notificationTag = "chat_dani",
+            mediaTypeHint = NotificationMessageEntity.MEDIA_HINT_NONE,
+            status = NotificationMessageEntity.STATUS_CAPTURED,
+            isViewOnce = true,
+            viewOnceLocalPath = null,
+            conversationId = convId,
+            fingerprint = NotificationMessageEntity.generateFingerprint(
+                NotificationMessageEntity.PKG_WHATSAPP, "Dani", "Dani", "①", baseTime
+            )
+        )
+        val firstId = repository.saveNotification(initialVo)
+        assertEquals(1, fakeDao.messages.size)
+
+        // 2. 600ms later WhatsApp updates the exact same tagged notification with the extracted vo_att_* JPEG
+        val voPath = "/data/user/0/com.wamemory.app/files/view_once/vo_att_com_whatsapp_1760600000600_1234.jpg"
+        val updatedVo = initialVo.copy(
+            timestamp = baseTime + 600L,
+            postTimeMillis = baseTime + 600L,
+            mediaTypeHint = NotificationMessageEntity.MEDIA_HINT_PHOTO,
+            viewOnceLocalPath = voPath,
+            fingerprint = NotificationMessageEntity.generateFingerprint(
+                NotificationMessageEntity.PKG_WHATSAPP, "Dani", "Dani", "①", baseTime + 600L
+            ),
+            captureFingerprint = ""
+        )
+        val mergedId = repository.saveNotification(updatedVo)
+        assertEquals(firstId, mergedId)
+        assertEquals(1, fakeDao.messages.size)
+        val merged = fakeDao.messages.single()
+        assertEquals(voPath, merged.viewOnceLocalPath)
+        assertEquals(NotificationMessageEntity.MEDIA_HINT_PHOTO, merged.mediaTypeHint)
+        assertTrue(merged.isViewOnce)
+
+        // 3. A second, separate View Once notification 2 seconds later must NEVER be collapsed into the first
+        val secondVoPath = "/data/user/0/com.wamemory.app/files/view_once/vo_att_com_whatsapp_1760600002600_5678.jpg"
+        val secondVo = initialVo.copy(
+            timestamp = baseTime + 2_600L,
+            postTimeMillis = baseTime + 2_600L,
+            mediaTypeHint = NotificationMessageEntity.MEDIA_HINT_PHOTO,
+            viewOnceLocalPath = secondVoPath,
+            fingerprint = NotificationMessageEntity.generateFingerprint(
+                NotificationMessageEntity.PKG_WHATSAPP, "Dani", "Dani", "①", baseTime + 2_600L
+            ),
+            captureFingerprint = ""
+        )
+        val secondId = repository.saveNotification(secondVo)
+        assertTrue(secondId != firstId)
+        assertEquals(2, fakeDao.messages.size)
+        assertEquals(voPath, fakeDao.messages[0].viewOnceLocalPath)
+        assertEquals(secondVoPath, fakeDao.messages[1].viewOnceLocalPath)
+    }
+
+    @Test
+    fun viewOnceMessage_protectedFromAllDeletionVariantsAndPreservedDuringCleanup() = runTest {
+        val baseTime = 1_760_700_000_000L
+        val convId = NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_WHATSAPP, false, "Sara")
+        val voPath = "/data/user/0/com.wamemory.app/files/view_once/vo_att_com_whatsapp_1760700000000_aaaa.jpg"
+
+        val voMsg = NotificationMessageEntity(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            conversationTitle = "Sara",
+            senderName = "Sara",
+            messageText = "View once photo",
+            timestamp = baseTime,
+            postTimeMillis = baseTime,
+            notificationKey = "0|com.whatsapp|2|chat_sara|1000",
+            notificationId = 2,
+            notificationTag = "chat_sara",
+            mediaTypeHint = NotificationMessageEntity.MEDIA_HINT_PHOTO,
+            status = NotificationMessageEntity.STATUS_CAPTURED,
+            isViewOnce = true,
+            viewOnceLocalPath = voPath,
+            conversationId = convId,
+            fingerprint = "fp_vo_protect_1",
+            captureFingerprint = "cfp_vo_protect_1"
+        )
+        val voId = repository.saveNotification(voMsg)
+
+        // All sender-deletion phrasings must leave the View Once row intact
+        val deletionTexts = listOf(
+            "This message was deleted",
+            "You deleted this message",
+            "Unsent a message"
+        )
+        deletionTexts.forEachIndexed { idx, delText ->
+            val delNotice = NotificationMessageEntity(
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                conversationTitle = "Sara",
+                senderName = "Sara",
+                messageText = delText,
+                timestamp = baseTime + (idx + 1) * 1_000L,
+                postTimeMillis = baseTime + (idx + 1) * 1_000L,
+                status = NotificationMessageEntity.STATUS_DELETED_NOTICE,
+                isViewOnce = false,
+                notificationKey = "0|com.whatsapp|2|chat_sara|1000",
+                conversationId = convId,
+                fingerprint = "fp_del_var_$idx",
+                captureFingerprint = "cfp_del_var_$idx"
+            )
+            repository.saveNotification(delNotice)
+        }
+
+        val afterDeletes = fakeDao.getById(voId)
+        assertNotNull(afterDeletes)
+        assertEquals(NotificationMessageEntity.STATUS_CAPTURED, afterDeletes!!.status)
+        assertEquals("View once photo", afterDeletes.messageText)
+        assertTrue(afterDeletes.isViewOnce)
+        assertEquals(voPath, afterDeletes.viewOnceLocalPath)
+
+        // Duplicate cleanup must prefer & preserve the row carrying viewOnceLocalPath
+        fakeDao.messages.add(
+            voMsg.copy(
+                id = 999L,
+                viewOnceLocalPath = null,
+                notificationTag = "chat_sara",
+                fingerprint = "fp_vo_dup_no_path",
+                captureFingerprint = "cfp_vo_dup_no_path"
+            )
+        )
+        // Strip viewOnceLocalPath from voId temporarily or add a tagged duplicate with path to test merge preference
+        val idxVo = fakeDao.messages.indexOfFirst { it.id == voId }
+        fakeDao.messages[idxVo] = fakeDao.messages[idxVo].copy(notificationTag = null)
+        // Now id=voId has viewOnceLocalPath & no tag, id=999 has tag & no viewOnceLocalPath.
+        // Cleanup must retain id=voId (with viewOnceLocalPath) rather than dropping the photo!
+        repository.cleanupExistingDuplicatesAndNoise(dryRun = false)
+        val remainingVo = fakeDao.messages.firstOrNull { it.isViewOnce }
+        assertNotNull(remainingVo)
+        assertEquals(voPath, remainingVo!!.viewOnceLocalPath)
+        assertEquals(NotificationMessageEntity.STATUS_CAPTURED, remainingVo.status)
     }
 }

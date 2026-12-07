@@ -1,11 +1,19 @@
 package com.wamemory.app.data.repository
 
+import android.Manifest
+import android.content.ContentUris
 import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
-import android.provider.DocumentsContract
-import android.util.Log
-import androidx.documentfile.provider.DocumentFile
+import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.util.Log
+import androidx.core.content.ContextCompat
+import androidx.documentfile.provider.DocumentFile
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
@@ -21,6 +29,7 @@ import com.wamemory.app.data.local.entity.MediaFileEntity
 import com.wamemory.app.data.local.entity.NotificationMessageEntity
 import com.wamemory.app.service.NotificationParser
 import com.wamemory.app.util.AppLog
+import com.wamemory.app.util.AvatarHelper
 import com.wamemory.app.util.MediaHelper
 import com.wamemory.app.util.NotificationMediaExtractor
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +43,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -51,6 +62,36 @@ data class SyncResult(
     val audioCount: Int,
     val docCount: Int,
     val message: String
+)
+
+data class VoiceNoteAccessStatus(
+    val hasAllFilesAccess: Boolean = false,
+    val hasMediaAudioPermission: Boolean = false,
+    val hasSafFolderAccess: Boolean = false,
+    val hasReadableStandardDirs: Boolean = false
+) {
+    val hasAnyAccess: Boolean
+        get() = hasAllFilesAccess || hasMediaAudioPermission || hasSafFolderAccess || hasReadableStandardDirs
+
+    val hasDirectVoiceNotesAccess: Boolean
+        get() = hasAllFilesAccess || hasSafFolderAccess || hasReadableStandardDirs
+
+    val summaryLabel: String
+        get() = when {
+            hasAllFilesAccess -> "All Files Access granted"
+            hasSafFolderAccess -> "WhatsApp folder connected via SAF"
+            hasReadableStandardDirs -> "WhatsApp directory readable"
+            hasMediaAudioPermission -> "Audio permission only (grant All Files or Folder for Voice Notes)"
+            else -> "Permission required to read WhatsApp Voice Notes"
+        }
+}
+
+data class VoiceNoteLookupResult(
+    val filePath: String? = null,
+    val missingPermission: Boolean = false,
+    val timedOut: Boolean = false,
+    val errorMessage: String? = null,
+    val accessStatus: VoiceNoteAccessStatus = VoiceNoteAccessStatus()
 )
 
 /**
@@ -115,6 +156,9 @@ open class MediaRepository(
 ) {
 
     private val scanMutex = Mutex()
+    private val claimedVoSourcesLock = Any()
+    private val claimedVoSourcesCache = HashMap<String, String>()
+    private var claimedVoSourcesLoaded = false
     private val mediaStatePrefs by lazy {
         context.getSharedPreferences("wamemory_media_state", Context.MODE_PRIVATE)
     }
@@ -282,7 +326,7 @@ open class MediaRepository(
         folderDao.deleteById(id)
     }
 
-    fun hasPersistedPermission(treeUri: Uri): Boolean {
+    open fun hasPersistedPermission(treeUri: Uri): Boolean {
         return try {
             context.contentResolver.persistedUriPermissions.any {
                 it.uri == treeUri && it.isReadPermission
@@ -535,6 +579,8 @@ open class MediaRepository(
                     }
                 }
 
+                // Traverse newest subdirectories (e.g. latest WhatsApp Voice Notes week like 202649) first
+                pendingDirs.sortByDescending { it.resolvedName }
                 for (subDir in pendingDirs) {
                     val subPath = if (relativePath.isEmpty()) subDir.resolvedName else "$relativePath/${subDir.resolvedName}"
                     val childDirUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, subDir.docId)
@@ -968,6 +1014,8 @@ open class MediaRepository(
             val privateMediaDirs = listOfNotNull(
                 File(context.getExternalFilesDir(null) ?: context.filesDir, "archived_media"),
                 File(context.filesDir, "archived_media"),
+                File(context.getExternalFilesDir(null) ?: context.filesDir, VOICE_NOTES_DIR_NAME),
+                File(context.filesDir, VOICE_NOTES_DIR_NAME),
                 File(context.getExternalFilesDir(null) ?: context.filesDir, "notification_thumbnails"),
                 File(context.filesDir, "notification_thumbnails")
             ).distinct()
@@ -1079,8 +1127,14 @@ open class MediaRepository(
             return@withContext existing
         }
 
+        val uriStr = try {
+            Uri.fromFile(file)?.toString()
+        } catch (_: Throwable) {
+            null
+        } ?: "file://${file.absolutePath}"
+
         val entity = MediaFileEntity(
-            uriString = Uri.fromFile(file).toString(),
+            uriString = uriStr,
             fileName = file.name,
             relativePath = file.parentFile?.name ?: "notification_thumbnails",
             mimeType = mimeType,
@@ -1204,14 +1258,105 @@ open class MediaRepository(
         return hasActiveFolderSubscriptions() || getStandardWhatsAppMediaDirs().isNotEmpty()
     }
 
+    open fun hasImageMediaStorePermission(): Boolean {
+        return try {
+            val hasAllFiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                false
+            }
+            if (hasAllFiles) return true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED) {
+                    return true
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    return true
+                }
+                false
+            } else {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    open suspend fun hasAccessibleImageSources(): Boolean = withContext(Dispatchers.IO) {
+        try {
+            hasActiveFolderSubscriptions() ||
+                getStandardWhatsAppMediaDirs().isNotEmpty() ||
+                hasImageMediaStorePermission()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     open fun getStandardWhatsAppMediaDirs(): List<File> {
         val extStorage = Environment.getExternalStorageDirectory()
         val candidates = listOf(
             File(extStorage, "Android/media/com.whatsapp/WhatsApp/Media"),
             File(extStorage, "Android/media/com.whatsapp.w4b/WhatsApp Business/Media"),
-            File(extStorage, "WhatsApp/Media")
+            File(extStorage, "WhatsApp/Media"),
+            File(extStorage, "WhatsApp Business/Media")
         )
         return candidates.filter { it.exists() && it.canRead() }
+    }
+
+    fun getVoiceNotesStorageDir(): File {
+        return File(context.filesDir, VOICE_NOTES_DIR_NAME).apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
+    open suspend fun getVoiceNoteAccessStatus(): VoiceNoteAccessStatus = withContext(Dispatchers.IO) {
+        val allFilesGranted = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        } catch (_: Throwable) {
+            false
+        }
+
+        val mediaAudioGranted = try {
+            val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Manifest.permission.READ_MEDIA_AUDIO
+            } else {
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            }
+            ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+
+        val safGranted = try {
+            hasActiveFolderSubscriptions()
+        } catch (_: Throwable) {
+            false
+        }
+
+        val readableDirs = try {
+            getStandardWhatsAppMediaDirs().any { baseDir ->
+                resolveVoiceNoteAudioRoots(baseDir, packageName = null).any { it.exists() && it.canRead() } ||
+                    baseDir.canRead()
+            }
+        } catch (_: Throwable) {
+            false
+        }
+
+        VoiceNoteAccessStatus(
+            hasAllFilesAccess = allFilesGranted,
+            hasMediaAudioPermission = mediaAudioGranted,
+            hasSafFolderAccess = safGranted,
+            hasReadableStandardDirs = readableDirs
+        )
     }
 
     internal fun selectUrgentStandardFiles(
@@ -1232,7 +1377,7 @@ open class MediaRepository(
 
         val childDirs = children.filter {
             it.isDirectory && !shouldSkipDirectoryForTarget(it.name, targetMediaType, urgentRecentOnlyMillis)
-        }
+        }.sortedByDescending { it.name }
         return childFiles to childDirs
     }
 
@@ -1342,6 +1487,9 @@ open class MediaRepository(
                 conversationTitle = conversationTitle
             )
             if (matchingMsg != null) {
+                if (matchingMsg.isViewOnce || NotificationParser.isExplicitViewOnceMarker(matchingMsg.messageText)) {
+                    return
+                }
                 val updatedHint = if (matchingMsg.mediaTypeHint == null || matchingMsg.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_NONE) {
                     when (mediaType) {
                         MediaFileEntity.TYPE_IMAGE -> NotificationMessageEntity.MEDIA_HINT_PHOTO
@@ -1350,12 +1498,11 @@ open class MediaRepository(
                         else -> matchingMsg.mediaTypeHint
                     }
                 } else matchingMsg.mediaTypeHint
-                val keepViewOnce = NotificationParser.isExplicitViewOnceMarker(matchingMsg.messageText)
                 notifDao.update(
                     matchingMsg.copy(
                         thumbnailPath = filePath,
                         mediaTypeHint = updatedHint,
-                        isViewOnce = if (keepViewOnce) matchingMsg.isViewOnce else false
+                        isViewOnce = false
                     )
                 )
                 Log.i(TAG, "DIAGNOSTIC: Successfully linked $mediaType ($filePath) to notification message ID=${matchingMsg.id}")
@@ -1376,7 +1523,7 @@ open class MediaRepository(
             val claimedPaths = notifDao.getAllLinkedThumbnailPaths().toMutableSet()
             val unlinked = notifDao.getUnlinkedMediaNotifications(limit = 150)
             for (msg in unlinked) {
-                if (NotificationParser.isExplicitViewOnceMarker(msg.messageText)) {
+                if (msg.isViewOnce || NotificationParser.isExplicitViewOnceMarker(msg.messageText)) {
                     continue
                 }
                 val targetMediaType = when (msg.mediaTypeHint) {
@@ -1447,6 +1594,9 @@ open class MediaRepository(
 
             for (msg in withThumbs) {
                 val path = msg.thumbnailPath ?: continue
+                if (NotificationMediaExtractor.isViewOnceArchivePath(path) &&
+                    !NotificationMediaExtractor.isInvalidViewOncePreviewPath(path)
+                ) continue
                 val isVoiceOrAudioMsg = msg.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_VOICE ||
                     msg.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_AUDIO
                 if (NotificationMediaExtractor.isAvatarOrDpPath(path) ||
@@ -1518,6 +1668,1009 @@ open class MediaRepository(
         } catch (e: Exception) {
             Log.w(TAG, "repairCrossChatMediaLinks failed: ${e.message}")
             0
+        }
+    }
+
+    /**
+     * Cleans up View Once records where a circular sender profile picture (DP) or legacy
+     * unverified large-icon preview was mistakenly saved in `viewOnceLocalPath`.
+     * Genuine verified View Once attachments (`vo_att_*`) and non-View-Once media are untouched.
+     */
+    suspend fun cleanupInvalidViewOnceAvatars(): Int = withContext(Dispatchers.IO) {
+        val notifDao = notificationDao ?: return@withContext 0
+        try {
+            val viewOnceRows = notifDao.getViewOnceMessagesWithLocalPath()
+            if (viewOnceRows.isEmpty()) return@withContext 0
+
+            val idsToClear = LinkedHashSet<Long>()
+            for (msg in viewOnceRows) {
+                val path = msg.viewOnceLocalPath ?: continue
+                if (NotificationMediaExtractor.isInvalidViewOncePreviewPath(path)) {
+                    idsToClear.add(msg.id)
+                    if (NotificationMediaExtractor.isViewOnceArchivePath(path) ||
+                        NotificationMediaExtractor.isAvatarOrDpPath(path)
+                    ) {
+                        try {
+                            val f = File(path)
+                            if (f.exists()) f.delete()
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+
+            if (idsToClear.isNotEmpty()) {
+                notifDao.clearViewOnceLocalPathByIds(idsToClear.toList())
+                Log.i(TAG, "Cleared ${idsToClear.size} invalid View Once avatar/DP preview paths")
+            }
+            idsToClear.size
+        } catch (e: Exception) {
+            Log.w(TAG, "cleanupInvalidViewOnceAvatars failed: ${e.message}")
+            0
+        }
+    }
+
+    /**
+     * Captures an exposed View Once image from legitimate non-rooted accessible Android sources
+     * (standard accessible WhatsApp image dirs, persisted SAF folders, or MediaStore.Images.Media
+     * when granted), verifies it is unclaimed and not a sender DP, copies it atomically into
+     * `filesDir/view_once/vo_att_*.jpg`, and links `viewOnceLocalPath` on [messageId].
+     */
+    suspend fun captureViewOnceImageInWindow(
+        timestampMillis: Long,
+        conversationTitle: String,
+        packageName: String,
+        messageId: Long,
+        windowMillis: Long = VIEW_ONCE_ARRIVAL_WINDOW_MS
+    ): String? = withContext(Dispatchers.IO) {
+        val notifDao = notificationDao
+        val existingMsg = if (messageId > 0L && notifDao != null) notifDao.getById(messageId) else null
+
+        val existingVoPath = existingMsg?.viewOnceLocalPath
+        if (!existingVoPath.isNullOrBlank() &&
+            !NotificationMediaExtractor.isInvalidViewOncePreviewPath(existingVoPath) &&
+            File(existingVoPath).let { it.exists() && it.length() > 0L }
+        ) {
+            return@withContext existingVoPath
+        }
+
+        if (packageName == NotificationMessageEntity.PKG_INSTAGRAM) {
+            return@withContext null
+        }
+
+        val targetTs = if (timestampMillis > 0L) {
+            timestampMillis
+        } else {
+            existingMsg?.timestamp?.takeIf { it > 0L } ?: System.currentTimeMillis()
+        }
+        val entityFingerprint = existingMsg?.fingerprint.orEmpty()
+
+        // Ambiguity guard: never guess across concurrent unlinked image/View Once chats
+        if (notifDao != null && targetTs > 0L) {
+            val distinctConvs = notifDao.countDistinctUnlinkedConversations(
+                mediaType = MediaFileEntity.TYPE_IMAGE,
+                minTime = targetTs - windowMillis,
+                maxTime = targetTs + windowMillis
+            )
+            if (distinctConvs > 1) {
+                Log.d(TAG, "Skipping View Once accessible capture ($distinctConvs concurrent chats around $targetTs)")
+                return@withContext null
+            }
+        }
+
+        val claimedPaths = ((notifDao?.getAllLinkedThumbnailPaths().orEmpty()) +
+            (notifDao?.getAllLinkedViewOncePaths().orEmpty())).toSet()
+
+        val avatarFile = try {
+            if (conversationTitle.isNotBlank()) {
+                AvatarHelper.getAvatarFile(context, conversationTitle, packageName)
+                    ?: run {
+                        val cleanConv = NotificationMessageEntity.normalizeTitle(conversationTitle) ?: conversationTitle.trim()
+                        val avatarDir = File(context.filesDir, "contact_avatars")
+                        val key = NotificationMessageEntity.sha256("$packageName|$cleanConv".lowercase())
+                        listOf(File(avatarDir, "${key}_pfp.png"), File(avatarDir, "${key}_pfp.webp"))
+                            .firstOrNull { it.exists() && it.length() > 0L }
+                    }
+            } else null
+        } catch (_: Throwable) {
+            null
+        }
+        val avatarSha256 = avatarFile?.takeIf { it.exists() && it.length() > 0L }?.let { calculateChecksumSync(it) }
+        val avatarGrid = avatarFile?.takeIf { it.exists() && it.length() > 0L }?.let { loadRgbGridFromFile(it) }
+
+        // 1. Standard accessible WhatsApp image dirs (WhatsApp Images / Private)
+        val stdCandidates = collectViewOnceImageCandidatesFromStandardDirs(
+            baseDirs = getStandardWhatsAppMediaDirs(),
+            targetTimestamp = targetTs,
+            windowMillis = windowMillis,
+            packageName = packageName
+        )
+        for (file in stdCandidates) {
+            val uriStr = try {
+                Uri.fromFile(file)?.toString()
+            } catch (_: Throwable) {
+                null
+            } ?: "file://${file.absolutePath}"
+            val saved = tryClaimAndSaveViewOnceCandidate(
+                filePath = file.absolutePath,
+                uriString = uriStr,
+                fileName = file.name,
+                fileSizeBytes = file.length(),
+                lastModifiedMillis = file.lastModified(),
+                conversationTitle = conversationTitle,
+                packageName = packageName,
+                entityFingerprint = entityFingerprint,
+                targetTimestamp = targetTs,
+                claimedPaths = claimedPaths,
+                avatarFile = avatarFile,
+                avatarSha256 = avatarSha256,
+                avatarGrid = avatarGrid,
+                isCircularDp = { NotificationMediaExtractor.isLikelyCircularAvatarFile(file) },
+                streamProvider = { file.inputStream() }
+            )
+            if (saved != null) {
+                markViewOnceCandidateClaimed(
+                    filePath = file.absolutePath,
+                    uriString = uriStr,
+                    fileName = file.name,
+                    fileSizeBytes = file.length(),
+                    lastModifiedMillis = file.lastModified(),
+                    sha256 = saved.sha256,
+                    savedViewOncePath = saved.savedPath,
+                    conversationTitle = conversationTitle,
+                    targetTimestamp = targetTs
+                )
+                attachViewOncePathToMessage(notifDao, messageId, saved.savedPath)
+                return@withContext saved.savedPath
+            }
+        }
+
+        // 2. Active SAF OpenDocumentTree subscriptions (newest-first, image types only)
+        val safCandidates = collectViewOnceImageCandidatesFromSafFolders(
+            targetTimestamp = targetTs,
+            windowMillis = windowMillis,
+            packageName = packageName
+        )
+        for (saf in safCandidates) {
+            val safUriStr = saf.docUri.toString()
+            val saved = tryClaimAndSaveViewOnceCandidate(
+                filePath = safUriStr,
+                uriString = safUriStr,
+                fileName = saf.name,
+                fileSizeBytes = saf.sizeBytes,
+                lastModifiedMillis = saf.lastModified,
+                conversationTitle = conversationTitle,
+                packageName = packageName,
+                entityFingerprint = entityFingerprint,
+                targetTimestamp = targetTs,
+                claimedPaths = claimedPaths,
+                avatarFile = avatarFile,
+                avatarSha256 = avatarSha256,
+                avatarGrid = avatarGrid,
+                isCircularDp = { false },
+                streamProvider = { context.contentResolver.openInputStream(saf.docUri) }
+            )
+            if (saved != null) {
+                markViewOnceCandidateClaimed(
+                    filePath = safUriStr,
+                    uriString = safUriStr,
+                    fileName = saf.name,
+                    fileSizeBytes = saf.sizeBytes,
+                    lastModifiedMillis = saf.lastModified,
+                    sha256 = saved.sha256,
+                    savedViewOncePath = saved.savedPath,
+                    conversationTitle = conversationTitle,
+                    targetTimestamp = targetTs
+                )
+                attachViewOncePathToMessage(notifDao, messageId, saved.savedPath)
+                return@withContext saved.savedPath
+            }
+        }
+
+        // 3. MediaStore.Images.Media.EXTERNAL_CONTENT_URI (ONLY when runtime/storage permission granted)
+        if (hasImageMediaStorePermission()) {
+            val msCandidates = collectViewOnceImageCandidatesFromMediaStore(
+                targetTimestamp = targetTs,
+                windowMillis = windowMillis,
+                packageName = packageName
+            )
+            for (ms in msCandidates) {
+                val msPath = ms.dataPath ?: ms.contentUri.toString()
+                val msUriStr = ms.contentUri.toString()
+                val saved = tryClaimAndSaveViewOnceCandidate(
+                    filePath = msPath,
+                    uriString = msUriStr,
+                    fileName = ms.name,
+                    fileSizeBytes = ms.sizeBytes,
+                    lastModifiedMillis = ms.modMillis,
+                    conversationTitle = conversationTitle,
+                    packageName = packageName,
+                    entityFingerprint = entityFingerprint,
+                    targetTimestamp = targetTs,
+                    claimedPaths = claimedPaths,
+                    avatarFile = avatarFile,
+                    avatarSha256 = avatarSha256,
+                    avatarGrid = avatarGrid,
+                    isCircularDp = { false },
+                    streamProvider = { context.contentResolver.openInputStream(ms.contentUri) }
+                )
+                if (saved != null) {
+                    markViewOnceCandidateClaimed(
+                        filePath = msPath,
+                        uriString = msUriStr,
+                        fileName = ms.name,
+                        fileSizeBytes = ms.sizeBytes,
+                        lastModifiedMillis = ms.modMillis,
+                        sha256 = saved.sha256,
+                        savedViewOncePath = saved.savedPath,
+                        conversationTitle = conversationTitle,
+                        targetTimestamp = targetTs
+                    )
+                    attachViewOncePathToMessage(notifDao, messageId, saved.savedPath)
+                    return@withContext saved.savedPath
+                }
+            }
+        }
+
+        null
+    }
+
+    private data class SavedViewOnceCandidate(
+        val savedPath: String,
+        val sha256: String
+    )
+
+    private fun getClaimedViewOnceSourcesFile(): File {
+        val dir = File(context.filesDir, NotificationMediaExtractor.VIEW_ONCE_DIR)
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "claimed_sources.txt")
+    }
+
+    private fun loadClaimedViewOnceSourcesLocked() {
+        if (claimedVoSourcesLoaded) return
+        claimedVoSourcesLoaded = true
+        try {
+            val file = getClaimedViewOnceSourcesFile()
+            if (file.exists() && file.canRead()) {
+                file.forEachLine(Charsets.UTF_8) { line ->
+                    val sep = line.indexOf('\t')
+                    if (sep > 0) {
+                        val key = line.substring(0, sep)
+                        val conv = line.substring(sep + 1)
+                        if (key.isNotBlank()) {
+                            claimedVoSourcesCache[key] = conv
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun isClaimedInViewOnceLedger(
+        filePath: String,
+        uriString: String,
+        sha256: String
+    ): Boolean {
+        synchronized(claimedVoSourcesLock) {
+            loadClaimedViewOnceSourcesLocked()
+            if (filePath.isNotBlank() && claimedVoSourcesCache.containsKey(filePath)) return true
+            if (uriString.isNotBlank() && claimedVoSourcesCache.containsKey(uriString)) return true
+            if (sha256.isNotBlank() && claimedVoSourcesCache.containsKey("sha256:$sha256")) return true
+            return false
+        }
+    }
+
+    private fun recordClaimedViewOnceSourceInLedger(
+        filePath: String,
+        uriString: String,
+        sha256: String,
+        conversationTitle: String
+    ) {
+        val safeConv = conversationTitle.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ').trim()
+            .ifBlank { "__claimed__" }
+        val keys = buildList {
+            if (filePath.isNotBlank()) add(filePath)
+            if (uriString.isNotBlank() && uriString != filePath) add(uriString)
+            if (sha256.isNotBlank()) add("sha256:$sha256")
+        }
+        if (keys.isEmpty()) return
+        synchronized(claimedVoSourcesLock) {
+            loadClaimedViewOnceSourcesLocked()
+            val newEntries = mutableListOf<Pair<String, String>>()
+            for (k in keys) {
+                if (!claimedVoSourcesCache.containsKey(k)) {
+                    claimedVoSourcesCache[k] = safeConv
+                    newEntries.add(k to safeConv)
+                }
+            }
+            if (newEntries.isNotEmpty()) {
+                try {
+                    val file = getClaimedViewOnceSourcesFile()
+                    file.appendText(
+                        newEntries.joinToString(separator = "") { (k, v) -> "$k\t$v\n" },
+                        Charsets.UTF_8
+                    )
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private suspend fun markViewOnceCandidateClaimed(
+        filePath: String,
+        uriString: String,
+        fileName: String,
+        fileSizeBytes: Long,
+        lastModifiedMillis: Long,
+        sha256: String,
+        savedViewOncePath: String,
+        conversationTitle: String,
+        targetTimestamp: Long
+    ) {
+        recordClaimedViewOnceSourceInLedger(
+            filePath = filePath,
+            uriString = uriString,
+            sha256 = sha256,
+            conversationTitle = conversationTitle
+        )
+        if (conversationTitle.isBlank()) return
+        try {
+            val matchedRows = buildList {
+                if (sha256.isNotBlank()) mediaDao.findByChecksum(sha256)?.let { add(it) }
+                if (uriString.isNotBlank()) mediaDao.findByUri(uriString)?.let { add(it) }
+                if (filePath.isNotBlank()) mediaDao.findByPath(filePath)?.let { add(it) }
+                if (fileSizeBytes > 0L && lastModifiedMillis > 0L && fileName.isNotBlank()) {
+                    mediaDao.findByMetadata(fileName, fileSizeBytes, lastModifiedMillis)?.let { add(it) }
+                }
+            }.distinctBy { it.id }
+
+            if (matchedRows.isNotEmpty()) {
+                for (row in matchedRows) {
+                    if (row.associatedConversation.isNullOrBlank()) {
+                        try {
+                            mediaDao.update(row.copy(associatedConversation = conversationTitle))
+                        } catch (_: Throwable) {}
+                    }
+                }
+            } else {
+                val safeSize = fileSizeBytes.takeIf { it > 0L } ?: File(savedViewOncePath).length()
+                val safeTs = if (lastModifiedMillis > 0L) lastModifiedMillis else targetTimestamp
+                val entity = MediaFileEntity(
+                    uriString = uriString.ifBlank { "file://$savedViewOncePath" },
+                    fileName = fileName.ifBlank { File(savedViewOncePath).name },
+                    relativePath = NotificationMediaExtractor.VIEW_ONCE_DIR,
+                    mimeType = MediaHelper.getMimeType(fileName.ifBlank { savedViewOncePath }),
+                    fileSizeBytes = safeSize,
+                    dateAddedMillis = safeTs,
+                    mediaType = MediaFileEntity.TYPE_IMAGE,
+                    isArchivedToPrivate = true,
+                    privateStoragePath = savedViewOncePath,
+                    checksumSha256 = sha256,
+                    associatedConversation = conversationTitle
+                )
+                try {
+                    mediaDao.insert(entity)
+                } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private suspend fun attachViewOncePathToMessage(
+        notifDao: NotificationDao?,
+        messageId: Long,
+        viewOncePath: String
+    ) {
+        if (notifDao == null || messageId <= 0L) return
+        try {
+            val existing = notifDao.getById(messageId) ?: return
+            val upgradedHint = if (existing.mediaTypeHint == null ||
+                existing.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_NONE
+            ) {
+                NotificationMessageEntity.MEDIA_HINT_PHOTO
+            } else {
+                existing.mediaTypeHint
+            }
+            notifDao.update(
+                existing.copy(
+                    viewOnceLocalPath = viewOncePath,
+                    isViewOnce = true,
+                    status = NotificationMessageEntity.STATUS_CAPTURED,
+                    mediaTypeHint = upgradedHint
+                )
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed attaching View Once path to message $messageId: ${e.message}")
+        }
+    }
+
+    private suspend fun tryClaimAndSaveViewOnceCandidate(
+        filePath: String,
+        uriString: String,
+        fileName: String,
+        fileSizeBytes: Long,
+        lastModifiedMillis: Long,
+        conversationTitle: String,
+        packageName: String,
+        entityFingerprint: String,
+        targetTimestamp: Long,
+        claimedPaths: Set<String>,
+        avatarFile: File?,
+        avatarSha256: String?,
+        avatarGrid: IntArray?,
+        isCircularDp: () -> Boolean,
+        streamProvider: () -> java.io.InputStream?
+    ): SavedViewOnceCandidate? {
+        if (NotificationMediaExtractor.isAvatarOrDpPath(filePath) ||
+            NotificationMediaExtractor.isAvatarOrDpPath(fileName)
+        ) {
+            return null
+        }
+        if (avatarFile != null && filePath == avatarFile.absolutePath) {
+            return null
+        }
+        if (isCircularDp()) {
+            return null
+        }
+
+        val bytes = try {
+            streamProvider()?.use { it.readBytes() }
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+
+        if (bytes.isEmpty()) return null
+
+        val sha256 = sha256HexBytes(bytes)
+        if (avatarSha256 != null && sha256 == avatarSha256) {
+            return null
+        }
+
+        if (isViewOnceCandidateClaimedOrMismatched(
+                filePath = filePath,
+                uriString = uriString,
+                fileName = fileName,
+                fileSizeBytes = fileSizeBytes,
+                lastModifiedMillis = lastModifiedMillis,
+                sha256 = sha256,
+                conversationTitle = conversationTitle,
+                claimedPaths = claimedPaths
+            )
+        ) {
+            return null
+        }
+
+        if (avatarGrid != null && isBytesSimilarToAvatarGrid(bytes, avatarGrid)) {
+            return null
+        }
+
+        val saveTs = if (lastModifiedMillis > 0L) lastModifiedMillis else targetTimestamp
+        val savedPath = NotificationMediaExtractor.saveViewOnceStreamAsJpeg(
+            context = context,
+            inputStream = ByteArrayInputStream(bytes),
+            packageName = packageName,
+            entityFingerprint = entityFingerprint,
+            timestampMillis = saveTs
+        ) ?: return null
+        return SavedViewOnceCandidate(savedPath = savedPath, sha256 = sha256)
+    }
+
+    internal suspend fun isViewOnceCandidateClaimedOrMismatched(
+        filePath: String,
+        uriString: String,
+        fileName: String,
+        fileSizeBytes: Long,
+        lastModifiedMillis: Long,
+        sha256: String,
+        conversationTitle: String,
+        claimedPaths: Set<String>
+    ): Boolean {
+        if (filePath in claimedPaths || uriString in claimedPaths) {
+            return true
+        }
+        if (isClaimedInViewOnceLedger(filePath = filePath, uriString = uriString, sha256 = sha256)) {
+            return true
+        }
+
+        val candidates = mutableListOf<MediaFileEntity>()
+        try {
+            mediaDao.findByPath(filePath)?.let { candidates.add(it) }
+            if (uriString != filePath) {
+                mediaDao.findByUri(uriString)?.let { candidates.add(it) }
+            }
+            if (fileSizeBytes > 0L && lastModifiedMillis > 0L && fileName.isNotBlank()) {
+                mediaDao.findByMetadata(fileName, fileSizeBytes, lastModifiedMillis)?.let { candidates.add(it) }
+            }
+            if (sha256.isNotBlank()) {
+                mediaDao.findByChecksum(sha256)?.let { candidates.add(it) }
+            }
+        } catch (_: Throwable) {
+            return false
+        }
+
+        for (existing in candidates) {
+            val archivedPath = existing.privateStoragePath
+            if (!archivedPath.isNullOrBlank() && archivedPath in claimedPaths) {
+                return true
+            }
+            val assocConv = existing.associatedConversation
+            if (!assocConv.isNullOrBlank() &&
+                conversationTitle.isNotBlank() &&
+                !assocConv.equals(conversationTitle, ignoreCase = true)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal fun resolveViewOnceImageRoots(baseDir: File, packageName: String?): List<File> {
+        val baseLower = baseDir.absolutePath.replace('\\', '/').lowercase()
+        val isBusinessDir = baseLower.contains("com.whatsapp.w4b") || baseLower.contains("whatsapp business")
+        if (packageName == NotificationMessageEntity.PKG_WHATSAPP && isBusinessDir) {
+            return emptyList()
+        }
+        if (packageName == NotificationMessageEntity.PKG_WHATSAPP_BUSINESS &&
+            (baseLower.contains("com.whatsapp/") || (baseLower.contains("whatsapp/") && !isBusinessDir))
+        ) {
+            return emptyList()
+        }
+
+        val rootNames = when (packageName) {
+            NotificationMessageEntity.PKG_WHATSAPP_BUSINESS -> listOf(
+                "WhatsApp Business Images",
+                "WhatsApp Business Images/Private"
+            )
+            NotificationMessageEntity.PKG_WHATSAPP -> listOf(
+                "WhatsApp Images",
+                "WhatsApp Images/Private"
+            )
+            else -> listOf(
+                "WhatsApp Images",
+                "WhatsApp Images/Private",
+                "WhatsApp Business Images",
+                "WhatsApp Business Images/Private"
+            )
+        }
+        val list = mutableListOf<File>()
+        if (baseDir.name.equals("WhatsApp Images", ignoreCase = true) ||
+            baseDir.name.equals("WhatsApp Business Images", ignoreCase = true)
+        ) {
+            list.add(baseDir)
+            list.add(File(baseDir, "Private"))
+        }
+        rootNames.forEach { rel -> list.add(File(baseDir, rel)) }
+        return list.distinctBy { it.absolutePath }
+    }
+
+    internal fun collectViewOnceImageCandidatesFromStandardDirs(
+        baseDirs: List<File>,
+        targetTimestamp: Long,
+        windowMillis: Long,
+        packageName: String? = null
+    ): List<File> {
+        val candidates = mutableListOf<File>()
+        for (baseDir in baseDirs) {
+            val roots = resolveViewOnceImageRoots(baseDir, packageName)
+            for (root in roots) {
+                if (!root.exists() || !root.canRead() || !root.isDirectory) continue
+                val children = root.listFiles() ?: continue
+                for (entry in children) {
+                    if (!entry.isFile) continue
+                    if (isExcludedViewOnceFileOrDirName(entry.name)) continue
+                    if (entry.length() <= 0L) continue
+                    val mime = MediaHelper.getMimeType(entry.name)
+                    if (!MediaHelper.isSupportedMedia(entry.name, mime) ||
+                        MediaHelper.determineMediaType(mime, entry.name) != MediaFileEntity.TYPE_IMAGE
+                    ) {
+                        continue
+                    }
+                    if (NotificationMediaExtractor.isAvatarOrDpPath(entry.name)) continue
+                    val inWindow = targetTimestamp <= 0L || windowMillis <= 0L ||
+                        kotlin.math.abs(entry.lastModified() - targetTimestamp) <= windowMillis
+                    if (inWindow) {
+                        candidates.add(entry)
+                    }
+                }
+            }
+        }
+        return candidates.sortedWith(
+            compareBy<File> { if (targetTimestamp > 0L) kotlin.math.abs(it.lastModified() - targetTimestamp) else 0L }
+                .thenByDescending { it.lastModified() }
+        )
+    }
+
+    private data class SafImageMatch(
+        val docUri: Uri,
+        val name: String,
+        val lastModified: Long,
+        val sizeBytes: Long
+    )
+
+    private suspend fun collectViewOnceImageCandidatesFromSafFolders(
+        targetTimestamp: Long,
+        windowMillis: Long,
+        packageName: String
+    ): List<SafImageMatch> {
+        val folders = try {
+            folderDao.getAutoScanFolders()
+        } catch (_: Throwable) {
+            return emptyList()
+        }
+        if (folders.isEmpty()) return emptyList()
+
+        val matches = mutableListOf<SafImageMatch>()
+        for (folder in folders) {
+            val treeUri = try {
+                Uri.parse(folder.treeUriString)
+            } catch (_: Throwable) {
+                continue
+            } ?: continue
+            if (!hasPersistedPermission(treeUri)) continue
+            if (!isSafFolderCompatibleWithPackage(folder.displayName, folder.treeUriString, packageName)) {
+                continue
+            }
+            val rootDocId = try {
+                DocumentsContract.getTreeDocumentId(treeUri)
+            } catch (_: Throwable) {
+                continue
+            } ?: continue
+            val rootDirUri = try {
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            } catch (_: Throwable) {
+                continue
+            } ?: continue
+
+            collectSafImageCandidates(
+                treeUri = treeUri,
+                dirUri = rootDirUri,
+                dirName = folder.displayName,
+                depth = 0,
+                maxDepth = 3,
+                targetTimestamp = targetTimestamp,
+                windowMillis = windowMillis,
+                packageName = packageName,
+                out = matches
+            )
+        }
+
+        return matches.sortedWith(
+            compareBy<SafImageMatch> { if (targetTimestamp > 0L) kotlin.math.abs(it.lastModified - targetTimestamp) else 0L }
+                .thenByDescending { it.lastModified }
+        )
+    }
+
+    private fun collectSafImageCandidates(
+        treeUri: Uri,
+        dirUri: Uri,
+        dirName: String,
+        depth: Int,
+        maxDepth: Int,
+        targetTimestamp: Long,
+        windowMillis: Long,
+        packageName: String,
+        out: MutableList<SafImageMatch>
+    ) {
+        if (depth > maxDepth) return
+        val childrenUri = try {
+            val docId = DocumentsContract.getDocumentId(dirUri)
+            DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        } catch (_: Throwable) {
+            return
+        }
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+            DocumentsContract.Document.COLUMN_SIZE
+        )
+        val subDirs = mutableListOf<Pair<String, String>>()
+        try {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                while (cursor.moveToNext()) {
+                    val childId = if (idIdx >= 0) cursor.getString(idIdx) ?: continue else continue
+                    val childName = if (nameIdx >= 0) cursor.getString(nameIdx) ?: continue else continue
+                    if (isExcludedViewOnceFileOrDirName(childName)) continue
+                    val childMime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
+                    val childMod = if (modIdx >= 0) cursor.getLong(modIdx) else 0L
+                    val childSize = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+
+                    if (childMime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        if (isSafSubdirEligibleForViewOnceImage(depth, dirName, childName, packageName)) {
+                            subDirs.add(childId to childName)
+                        }
+                    } else if (childSize > 0L &&
+                        !NotificationMediaExtractor.isAvatarOrDpPath(childName) &&
+                        matchesTargetMediaType(childName, childMime, MediaFileEntity.TYPE_IMAGE) &&
+                        MediaHelper.isSupportedMedia(childName, childMime)
+                    ) {
+                        val inWindow = targetTimestamp <= 0L || windowMillis <= 0L ||
+                            kotlin.math.abs(childMod - targetTimestamp) <= windowMillis
+                        if (inWindow) {
+                            val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                            if (fileUri != null) {
+                                out.add(SafImageMatch(fileUri, childName, childMod, childSize))
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            return
+        }
+
+        // Traverse Private/ and newest subfolders first
+        subDirs.sortedWith(
+            compareByDescending<Pair<String, String>> { it.second.equals("Private", ignoreCase = true) }
+                .thenByDescending { it.second }
+        ).forEach { (childId, childName) ->
+            val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId) ?: return@forEach
+            collectSafImageCandidates(
+                treeUri = treeUri,
+                dirUri = childUri,
+                dirName = childName,
+                depth = depth + 1,
+                maxDepth = maxDepth,
+                targetTimestamp = targetTimestamp,
+                windowMillis = windowMillis,
+                packageName = packageName,
+                out = out
+            )
+        }
+    }
+
+    internal fun isSafFolderCompatibleWithPackage(
+        displayName: String,
+        treeUriString: String,
+        packageName: String
+    ): Boolean {
+        val combined = "$displayName $treeUriString".lowercase()
+        val isBusiness = combined.contains("whatsapp business") || combined.contains("com.whatsapp.w4b")
+        val isPersonal = combined.contains("com.whatsapp/") ||
+            combined.contains("com.whatsapp%2f") ||
+            (combined.contains("whatsapp images") && !isBusiness)
+        return when (packageName) {
+            NotificationMessageEntity.PKG_WHATSAPP_BUSINESS -> !isPersonal
+            NotificationMessageEntity.PKG_WHATSAPP -> !isBusiness
+            else -> true
+        }
+    }
+
+    private fun isSafSubdirEligibleForViewOnceImage(
+        depth: Int,
+        parentDirName: String,
+        childDirName: String,
+        packageName: String
+    ): Boolean {
+        if (isExcludedViewOnceFileOrDirName(childDirName)) return false
+        val lower = childDirName.lowercase()
+        if (lower == "sent" || lower == "profile" || lower == "profile pictures" ||
+            lower == "avatar" || lower == "avatars" || lower == ".statuses" ||
+            lower.contains("video") || lower.contains("audio") ||
+            lower.contains("voice") || lower.contains("doc") ||
+            lower.contains("sticker") || lower.contains("wallpaper")
+        ) {
+            return false
+        }
+        val parentLower = parentDirName.lowercase()
+        if (depth == 0 && !parentLower.contains("image")) {
+            val wantsBusiness = packageName == NotificationMessageEntity.PKG_WHATSAPP_BUSINESS
+            if (!lower.contains("image")) return false
+            if (wantsBusiness && !lower.contains("business")) return false
+            if (!wantsBusiness && packageName == NotificationMessageEntity.PKG_WHATSAPP && lower.contains("business")) return false
+        }
+        return true
+    }
+
+    private data class MediaStoreImageCandidate(
+        val contentUri: Uri,
+        val name: String,
+        val modMillis: Long,
+        val sizeBytes: Long,
+        val dataPath: String?
+    )
+
+    private fun collectViewOnceImageCandidatesFromMediaStore(
+        targetTimestamp: Long,
+        windowMillis: Long,
+        packageName: String
+    ): List<MediaStoreImageCandidate> {
+        val hasWindow = targetTimestamp > 0L && windowMillis > 0L
+        val minSec = if (hasWindow) ((targetTimestamp - windowMillis) / 1000L - 1L).coerceAtLeast(0L) else 0L
+        val maxSec = if (hasWindow) ((targetTimestamp + windowMillis) / 1000L + 1L) else Long.MAX_VALUE
+
+        val projection = buildList {
+            add(MediaStore.Images.Media._ID)
+            add(MediaStore.Images.Media.DISPLAY_NAME)
+            add(MediaStore.Images.Media.DATE_MODIFIED)
+            add(MediaStore.Images.Media.SIZE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Images.Media.RELATIVE_PATH)
+            } else {
+                @Suppress("DEPRECATION")
+                add(MediaStore.Images.Media.DATA)
+            }
+        }.toTypedArray()
+
+        val selection = if (hasWindow) {
+            "${MediaStore.Images.Media.DATE_MODIFIED} >= ? AND ${MediaStore.Images.Media.DATE_MODIFIED} <= ? AND ${MediaStore.Images.Media.SIZE} > 0"
+        } else {
+            "${MediaStore.Images.Media.SIZE} > 0"
+        }
+        val selectionArgs = if (hasWindow) arrayOf(minSec.toString(), maxSec.toString()) else null
+        val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
+
+        val candidates = mutableListOf<MediaStoreImageCandidate>()
+        try {
+            context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                sortOrder
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+                val nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                val modIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
+                val sizeIdx = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
+                val relIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+                } else -1
+                @Suppress("DEPRECATION")
+                val dataIdx = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Images.Media.DATA)
+                } else -1
+
+                while (cursor.moveToNext() && candidates.size < 30) {
+                    val id = if (idIdx >= 0) cursor.getLong(idIdx) else continue
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: continue else continue
+                    if (isExcludedViewOnceFileOrDirName(name)) continue
+                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                    if (size <= 0L) continue
+                    val modMillis = if (modIdx >= 0) cursor.getLong(modIdx) * 1000L else 0L
+                    if (hasWindow && kotlin.math.abs(modMillis - targetTimestamp) > windowMillis + 1_000L) continue
+                    val pathInfo = when {
+                        relIdx >= 0 -> cursor.getString(relIdx)
+                        dataIdx >= 0 -> cursor.getString(dataIdx)
+                        else -> null
+                    }
+                    if (!isEligibleWhatsAppMediaStoreImagePath(pathInfo, name, packageName)) continue
+                    val contentUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    candidates.add(
+                        MediaStoreImageCandidate(
+                            contentUri = contentUri,
+                            name = name,
+                            modMillis = modMillis,
+                            sizeBytes = size,
+                            dataPath = pathInfo
+                        )
+                    )
+                }
+            }
+        } catch (_: SecurityException) {
+            return emptyList()
+        } catch (_: Throwable) {
+            return emptyList()
+        }
+
+        return candidates.sortedWith(
+            compareBy<MediaStoreImageCandidate> { if (targetTimestamp > 0L) kotlin.math.abs(it.modMillis - targetTimestamp) else 0L }
+                .thenByDescending { it.modMillis }
+        )
+    }
+
+    internal fun isEligibleWhatsAppMediaStoreImagePath(
+        relativeOrDataPath: String?,
+        fileName: String,
+        packageName: String
+    ): Boolean {
+        if (isExcludedViewOnceFileOrDirName(fileName)) return false
+        if (NotificationMediaExtractor.isAvatarOrDpPath(fileName) ||
+            NotificationMediaExtractor.isAvatarOrDpPath(relativeOrDataPath)
+        ) {
+            return false
+        }
+        val mime = MediaHelper.getMimeType(fileName)
+        if (!MediaHelper.isSupportedMedia(fileName, mime) ||
+            MediaHelper.determineMediaType(mime, fileName) != MediaFileEntity.TYPE_IMAGE
+        ) {
+            return false
+        }
+        val normPath = relativeOrDataPath.orEmpty().replace('\\', '/').trim()
+        if (normPath.isEmpty()) return false
+        val lowerPath = normPath.lowercase()
+        val segments = lowerPath.split('/').filter { it.isNotBlank() }
+        if (segments.any {
+                it == "sent" || it == "profile" || it == "profile pictures" ||
+                    it == "avatar" || it == "avatars" || it == ".statuses" ||
+                    it.startsWith(".")
+            }
+        ) {
+            return false
+        }
+        if (lowerPath.contains("sticker") || lowerPath.contains("wallpaper")) {
+            return false
+        }
+        val isWaBusinessPath = lowerPath.contains("whatsapp business images") ||
+            lowerPath.contains("com.whatsapp.w4b")
+        val isWaPersonalPath = lowerPath.contains("whatsapp images") && !isWaBusinessPath
+        return when (packageName) {
+            NotificationMessageEntity.PKG_WHATSAPP_BUSINESS -> isWaBusinessPath
+            NotificationMessageEntity.PKG_WHATSAPP -> isWaPersonalPath
+            else -> isWaPersonalPath || isWaBusinessPath
+        }
+    }
+
+    private fun isExcludedViewOnceFileOrDirName(name: String): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith(".")) return true
+        val lower = trimmed.lowercase()
+        return lower == "sent" ||
+            lower == "profile" ||
+            lower == "profile pictures" ||
+            lower == "avatar" ||
+            lower == "avatars" ||
+            lower == ".statuses" ||
+            lower.endsWith(".tmp") ||
+            lower.endsWith(".enc") ||
+            lower.endsWith(".download") ||
+            lower.endsWith(".crdownload")
+    }
+
+    private fun sha256HexBytes(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun loadRgbGridFromFile(file: File): IntArray? {
+        return try {
+            val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+            try {
+                computeRgbGrid16x16(bmp)
+            } finally {
+                bmp.recycle()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun isBytesSimilarToAvatarGrid(bytes: ByteArray, avatarGrid: IntArray): Boolean {
+        return try {
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return false
+            try {
+                val grid = computeRgbGrid16x16(bmp) ?: return false
+                NotificationMediaExtractor.areRgbGridsSimilar(grid, avatarGrid)
+            } finally {
+                bmp.recycle()
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun computeRgbGrid16x16(bitmap: Bitmap): IntArray? {
+        return try {
+            val side = 16
+            val scaled = if (bitmap.width == side && bitmap.height == side) {
+                bitmap
+            } else {
+                Bitmap.createScaledBitmap(bitmap, side, side, true)
+            }
+            try {
+                val pixels = IntArray(side * side)
+                scaled.getPixels(pixels, 0, side, 0, 0, side, side)
+                pixels
+            } finally {
+                if (scaled !== bitmap) scaled.recycle()
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -1600,109 +2753,722 @@ open class MediaRepository(
         timestamp: Long,
         conversationTitle: String? = null,
         packageName: String? = null
+    ): String? = findPlayableAudioResult(
+        timestamp = timestamp,
+        conversationTitle = conversationTitle,
+        packageName = packageName
+    ).filePath
+
+    /**
+     * Captures a newly downloaded WhatsApp Voice Note matching [timestampMillis] within [windowMillis]
+     * (default ±30s), copies it immediately into `context.filesDir/voice_notes/`, registers it in
+     * `media_files`, and attaches its local path to [messageId] if provided.
+     */
+    suspend fun captureVoiceNoteInWindow(
+        timestampMillis: Long,
+        conversationTitle: String? = null,
+        packageName: String? = null,
+        messageId: Long? = null,
+        windowMillis: Long = VOICE_NOTE_ARRIVAL_WINDOW_MS
     ): String? = withContext(Dispatchers.IO) {
-        val isAudioFile = { name: String ->
-            NotificationMediaExtractor.isPlayableAudioPath(name)
-        }
-
-        val isAudioCandidateAllowed: (MediaFileEntity) -> Boolean = { candidate ->
-            val conv = candidate.associatedConversation
-            val matchesConv = conv.isNullOrBlank() || conversationTitle.isNullOrBlank() ||
-                conv.equals(conversationTitle, ignoreCase = true)
-            val isSentFolder = candidate.relativePath.contains("Sent", ignoreCase = true)
-            val matchesPkg = when (packageName) {
-                NotificationMessageEntity.PKG_INSTAGRAM ->
-                    (!conv.isNullOrBlank() && conv.equals(conversationTitle, ignoreCase = true)) ||
-                        candidate.relativePath.contains("notification_thumbnails", ignoreCase = true) ||
-                        candidate.relativePath.contains("instagram", ignoreCase = true)
-                else -> true
-            }
-            matchesConv && !isSentFolder && matchesPkg
-        }
-
-        val checkDbForAudio: suspend () -> String? = {
-            if (timestamp > 0L) {
-                val claimedPaths = notificationDao?.getAllLinkedThumbnailPaths()?.toSet() ?: emptySet()
-                val candidates = mediaDao.findClosestMediaCandidates(
-                    mediaType = MediaFileEntity.TYPE_AUDIO,
-                    targetTime = timestamp,
-                    minTime = timestamp - 300_000L,
-                    maxTime = timestamp + 300_000L
-                ).filter { isAudioCandidateAllowed(it) }
-
-                val strictWindowCandidates = candidates.filter {
-                    kotlin.math.abs(it.dateAddedMillis - timestamp) <= STRICT_LINK_WINDOW_MS
-                }
-                val pool = strictWindowCandidates.ifEmpty { candidates }
-                val chosen = pool.firstOrNull { candidate ->
-                    val p = candidate.privateStoragePath
-                    !p.isNullOrBlank() && p !in claimedPaths && File(p).let { it.exists() && it.length() > 0L && isAudioFile(it.name) }
-                } ?: pool.firstOrNull { candidate ->
-                    val p = candidate.privateStoragePath
-                    !p.isNullOrBlank() && File(p).let { it.exists() && it.length() > 0L && isAudioFile(it.name) }
-                } ?: pool.firstOrNull { candidate ->
-                    candidate.uriString.startsWith("content://") && isAudioFile(candidate.fileName)
-                }
-
-                chosen?.privateStoragePath ?: chosen?.uriString?.takeIf { it.startsWith("content://") && isAudioFile(chosen.fileName) }
-            } else null
-        }
-
-        checkDbForAudio()?.let { return@withContext it }
-
         if (packageName == NotificationMessageEntity.PKG_INSTAGRAM) {
             return@withContext null
         }
 
-        val activeFolders = folderDao.getAutoScanFolders()
-        if (activeFolders.isNotEmpty()) {
-            try {
-                scanAndArchiveFolders(
-                    targetMediaType = MediaFileEntity.TYPE_AUDIO,
-                    urgentRecentOnlyMillis = if (timestamp > 0L) timestamp - 15 * 60_000L else 0L
-                )
-            } catch (e: Exception) {
-                Log.w(TAG, "Quick audio scan failed: ${e.message}")
+        val notifDao = notificationDao
+        if (messageId != null && messageId > 0L && notifDao != null) {
+            val existingMsg = notifDao.getById(messageId)
+            val savedPath = existingMsg?.thumbnailPath
+            if (!savedPath.isNullOrBlank() &&
+                NotificationMediaExtractor.isPlayableAudioPath(savedPath) &&
+                File(savedPath).let { it.exists() && it.length() > 0L }
+            ) {
+                return@withContext savedPath
             }
-            checkDbForAudio()?.let { return@withContext it }
         }
 
-        // Standard device fallback scanning WhatsApp Voice Notes (recursive weekly subfolders) & WhatsApp Audio
-        val stdDirs = getStandardWhatsAppMediaDirs()
-        for (baseDir in stdDirs) {
-            val audioRoots = listOf(
-                File(baseDir, "WhatsApp Voice Notes"),
-                File(baseDir, "WhatsApp Audio"),
-                File(baseDir, "WhatsApp Business Voice Notes"),
-                File(baseDir, "WhatsApp Business Audio")
+        val claimedPaths = notifDao?.getAllLinkedThumbnailPaths()?.toSet() ?: emptySet()
+        val localFile = findAndCopyMatchingVoiceNoteToInternalStorage(
+            targetTimestamp = timestampMillis,
+            windowMillis = windowMillis,
+            conversationTitle = conversationTitle,
+            packageName = packageName,
+            claimedPaths = claimedPaths,
+            latestWeeklyOnly = false
+        ) ?: return@withContext null
+
+        val registered = registerLocalMediaFile(
+            filePath = localFile.absolutePath,
+            conversationTitle = conversationTitle,
+            mediaTypeHint = NotificationMessageEntity.MEDIA_HINT_VOICE,
+            timestamp = if (timestampMillis > 0L) timestampMillis else localFile.lastModified()
+        )
+        val storedPath = registered?.privateStoragePath ?: localFile.absolutePath
+
+        if (messageId != null && messageId > 0L && notifDao != null) {
+            attachVoiceNotePathToMessage(notifDao, messageId, storedPath)
+        } else {
+            linkMediaToNotification(
+                filePath = storedPath,
+                mediaType = MediaFileEntity.TYPE_AUDIO,
+                dateAdded = if (timestampMillis > 0L) timestampMillis else localFile.lastModified(),
+                conversationTitle = conversationTitle,
+                relativePath = VOICE_NOTES_DIR_NAME
             )
-            val candidates = mutableListOf<File>()
-            for (root in audioRoots) {
-                if (root.exists() && root.canRead()) {
-                    root.walkTopDown()
-                        .maxDepth(4)
-                        .filter { it.isFile && it.length() > 0L && isAudioFile(it.name) }
-                        .forEach { candidates.add(it) }
-                }
+        }
+        storedPath
+    }
+
+    /**
+     * Resolves a playable voice note with explicit permission checks, one-time weekly-subfolder scan
+     * (±60s fallback on tap), immediate copy to `filesDir/voice_notes/`, and a hard timeout guard so
+     * the UI never hangs on "Finding voice note...".
+     */
+    suspend fun findPlayableAudioResult(
+        timestamp: Long,
+        conversationTitle: String? = null,
+        packageName: String? = null,
+        existingPath: String? = null,
+        messageId: Long? = null,
+        timeoutMillis: Long = VOICE_NOTE_LOOKUP_TIMEOUT_MS
+    ): VoiceNoteLookupResult = withContext(Dispatchers.IO) {
+        if (!existingPath.isNullOrBlank() && NotificationMediaExtractor.isPlayableAudioPath(existingPath)) {
+            if (existingPath.startsWith("content://")) {
+                return@withContext VoiceNoteLookupResult(filePath = existingPath)
             }
-            val matching = if (timestamp > 0L) {
-                candidates.minByOrNull { kotlin.math.abs(it.lastModified() - timestamp) }
-            } else {
-                candidates.maxByOrNull { it.lastModified() }
-            }
-            if (matching != null && (timestamp <= 0L || kotlin.math.abs(matching.lastModified() - timestamp) <= 300_000L)) {
-                processMediaFile(
-                    uri = Uri.fromFile(matching),
-                    rawFileName = matching.name,
-                    mimeTypeHint = MediaHelper.getMimeType(matching.name),
-                    lastModifiedMillis = matching.lastModified(),
-                    relativePath = matching.parentFile?.name ?: "WhatsApp Voice Notes",
-                    fileSizeHint = matching.length()
-                )
-                return@withContext checkDbForAudio() ?: matching.absolutePath
+            val existingFile = File(existingPath)
+            if (existingFile.exists() && existingFile.length() > 0L) {
+                return@withContext VoiceNoteLookupResult(filePath = existingFile.absolutePath)
             }
         }
-        null
+
+        val notifDao = notificationDao
+        if (messageId != null && messageId > 0L && notifDao != null) {
+            val savedPath = notifDao.getById(messageId)?.thumbnailPath
+            if (!savedPath.isNullOrBlank() && NotificationMediaExtractor.isPlayableAudioPath(savedPath)) {
+                val savedFile = File(savedPath)
+                if (savedPath.startsWith("content://") || (savedFile.exists() && savedFile.length() > 0L)) {
+                    return@withContext VoiceNoteLookupResult(filePath = savedPath)
+                }
+            }
+        }
+
+        val timedResult = withTimeoutOrNull(timeoutMillis) {
+            val isAudioCandidateAllowed: (MediaFileEntity) -> Boolean = { candidate ->
+                val conv = candidate.associatedConversation
+                val matchesConv = conv.isNullOrBlank() || conversationTitle.isNullOrBlank() ||
+                    conv.equals(conversationTitle, ignoreCase = true)
+                val isSentFolder = candidate.relativePath.contains("Sent", ignoreCase = true)
+                val matchesPkg = when (packageName) {
+                    NotificationMessageEntity.PKG_INSTAGRAM ->
+                        (!conv.isNullOrBlank() && conv.equals(conversationTitle, ignoreCase = true)) ||
+                            candidate.relativePath.contains("notification_thumbnails", ignoreCase = true) ||
+                            candidate.relativePath.contains("instagram", ignoreCase = true)
+                    else -> true
+                }
+                matchesConv && !isSentFolder && matchesPkg
+            }
+
+            val checkDbForAudio: suspend () -> String? = {
+                if (timestamp > 0L) {
+                    val claimedPaths = notifDao?.getAllLinkedThumbnailPaths()?.toSet() ?: emptySet()
+                    val candidates = mediaDao.findClosestMediaCandidates(
+                        mediaType = MediaFileEntity.TYPE_AUDIO,
+                        targetTime = timestamp,
+                        minTime = timestamp - 300_000L,
+                        maxTime = timestamp + 300_000L
+                    ).filter { isAudioCandidateAllowed(it) }
+
+                    val strictWindowCandidates = candidates.filter {
+                        kotlin.math.abs(it.dateAddedMillis - timestamp) <= STRICT_LINK_WINDOW_MS
+                    }
+                    val pool = strictWindowCandidates.ifEmpty { candidates }
+                    val chosen = pool.firstOrNull { candidate ->
+                        val p = candidate.privateStoragePath
+                        !p.isNullOrBlank() && p !in claimedPaths && File(p).let {
+                            it.exists() && it.length() > 0L && NotificationMediaExtractor.isPlayableAudioPath(it.name)
+                        }
+                    } ?: pool.firstOrNull { candidate ->
+                        val p = candidate.privateStoragePath
+                        !p.isNullOrBlank() && File(p).let {
+                            it.exists() && it.length() > 0L && NotificationMediaExtractor.isPlayableAudioPath(it.name)
+                        }
+                    } ?: pool.firstOrNull { candidate ->
+                        candidate.uriString.startsWith("content://") && NotificationMediaExtractor.isPlayableAudioPath(candidate.fileName)
+                    }
+
+                    chosen?.privateStoragePath ?: chosen?.uriString?.takeIf {
+                        it.startsWith("content://") && NotificationMediaExtractor.isPlayableAudioPath(chosen.fileName)
+                    }
+                } else null
+            }
+
+            checkDbForAudio()?.let { dbAudioPath ->
+                if (messageId != null && messageId > 0L && notifDao != null) {
+                    attachVoiceNotePathToMessage(notifDao, messageId, dbAudioPath)
+                }
+                return@withTimeoutOrNull VoiceNoteLookupResult(filePath = dbAudioPath)
+            }
+
+            if (packageName == NotificationMessageEntity.PKG_INSTAGRAM) {
+                return@withTimeoutOrNull VoiceNoteLookupResult(
+                    filePath = null,
+                    errorMessage = "Instagram voice note audio was not exposed in the notification"
+                )
+            }
+
+            val accessStatus = getVoiceNoteAccessStatus()
+            if (!accessStatus.hasAnyAccess) {
+                return@withTimeoutOrNull VoiceNoteLookupResult(
+                    filePath = null,
+                    missingPermission = true,
+                    accessStatus = accessStatus,
+                    errorMessage = "Storage permission required to access WhatsApp Voice Notes."
+                )
+            }
+
+            val claimedPaths = notifDao?.getAllLinkedThumbnailPaths()?.toSet() ?: emptySet()
+            val copiedVoiceNote = findAndCopyMatchingVoiceNoteToInternalStorage(
+                targetTimestamp = timestamp,
+                windowMillis = VOICE_NOTE_TAP_WINDOW_MS,
+                conversationTitle = conversationTitle,
+                packageName = packageName,
+                claimedPaths = claimedPaths,
+                latestWeeklyOnly = true,
+                allowMediaStore = accessStatus.hasMediaAudioPermission
+            )
+
+            if (copiedVoiceNote != null && copiedVoiceNote.exists() && copiedVoiceNote.length() > 0L) {
+                val registered = registerLocalMediaFile(
+                    filePath = copiedVoiceNote.absolutePath,
+                    conversationTitle = conversationTitle,
+                    mediaTypeHint = NotificationMessageEntity.MEDIA_HINT_VOICE,
+                    timestamp = if (timestamp > 0L) timestamp else copiedVoiceNote.lastModified()
+                )
+                val finalPath = registered?.privateStoragePath ?: copiedVoiceNote.absolutePath
+                if (messageId != null && messageId > 0L && notifDao != null) {
+                    attachVoiceNotePathToMessage(notifDao, messageId, finalPath)
+                }
+                return@withTimeoutOrNull VoiceNoteLookupResult(
+                    filePath = finalPath,
+                    accessStatus = accessStatus
+                )
+            }
+
+            // One-time SAF audio archive pass if standard/fast copy didn't resolve yet
+            val activeFolders = try {
+                folderDao.getAutoScanFolders()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            if (activeFolders.isNotEmpty()) {
+                try {
+                    scanAndArchiveFolders(
+                        targetMediaType = MediaFileEntity.TYPE_AUDIO,
+                        urgentRecentOnlyMillis = if (timestamp > 0L) timestamp - VOICE_NOTE_TAP_WINDOW_MS else 0L
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "Quick audio scan failed: ${e.message}")
+                }
+                checkDbForAudio()?.let { safDbPath ->
+                    if (messageId != null && messageId > 0L && notifDao != null) {
+                        attachVoiceNotePathToMessage(notifDao, messageId, safDbPath)
+                    }
+                    return@withTimeoutOrNull VoiceNoteLookupResult(
+                        filePath = safDbPath,
+                        accessStatus = accessStatus
+                    )
+                }
+            }
+
+            if (!accessStatus.hasDirectVoiceNotesAccess) {
+                return@withTimeoutOrNull VoiceNoteLookupResult(
+                    filePath = null,
+                    missingPermission = true,
+                    accessStatus = accessStatus,
+                    errorMessage = "WhatsApp Voice Notes folder requires All Files Access or folder permission."
+                )
+            }
+
+            VoiceNoteLookupResult(
+                filePath = null,
+                missingPermission = false,
+                accessStatus = accessStatus,
+                errorMessage = VOICE_NOTE_NOT_FOUND_MESSAGE
+            )
+        }
+
+        if (timedResult == null) {
+            return@withContext VoiceNoteLookupResult(
+                filePath = null,
+                timedOut = true,
+                accessStatus = getVoiceNoteAccessStatus(),
+                errorMessage = VOICE_NOTE_NOT_FOUND_MESSAGE
+            )
+        }
+        timedResult
+    }
+
+    private suspend fun attachVoiceNotePathToMessage(
+        notifDao: NotificationDao,
+        messageId: Long,
+        audioPath: String
+    ) {
+        try {
+            val existing = notifDao.getById(messageId) ?: return
+            val curThumb = existing.thumbnailPath
+            val canReplace = curThumb.isNullOrBlank() ||
+                !NotificationMediaExtractor.isPlayableAudioPath(curThumb) ||
+                !File(curThumb).let { it.exists() && it.length() > 0L }
+            if (canReplace) {
+                notifDao.update(
+                    existing.copy(
+                        thumbnailPath = audioPath,
+                        mediaTypeHint = if (existing.mediaTypeHint == null || existing.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_NONE) {
+                            NotificationMessageEntity.MEDIA_HINT_VOICE
+                        } else {
+                            existing.mediaTypeHint
+                        }
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed attaching voice note path to message $messageId: ${e.message}")
+        }
+    }
+
+    private suspend fun findAndCopyMatchingVoiceNoteToInternalStorage(
+        targetTimestamp: Long,
+        windowMillis: Long,
+        conversationTitle: String?,
+        packageName: String?,
+        claimedPaths: Set<String>,
+        latestWeeklyOnly: Boolean,
+        allowMediaStore: Boolean = false
+    ): File? {
+        // 1. Standard Android 11+ & Legacy storage paths (including weekly YYYYWW subfolders)
+        val stdDirs = getStandardWhatsAppMediaDirs()
+        val stdCandidates = collectVoiceNoteCandidatesFromStandardDirs(
+            baseDirs = stdDirs,
+            targetTimestamp = targetTimestamp,
+            windowMillis = windowMillis,
+            packageName = packageName,
+            latestWeeklyOnly = latestWeeklyOnly
+        )
+        for (candidate in stdCandidates) {
+            if (isSourceAudioAlreadyClaimed(candidate.name, candidate.length(), candidate.lastModified(), claimedPaths)) {
+                continue
+            }
+            val copied = copyStreamToVoiceNotesDir(
+                inputProvider = { candidate.inputStream() },
+                rawFileName = candidate.name,
+                timestampMillis = if (candidate.lastModified() > 0L) candidate.lastModified() else targetTimestamp
+            )
+            if (copied != null) return copied
+        }
+
+        // 2. SAF tree folders (newest weekly subfolder first, e.g. WhatsApp Voice Notes/202649/)
+        val safFile = findAndCopyVoiceNoteFromSafFolders(
+            targetTimestamp = targetTimestamp,
+            windowMillis = windowMillis,
+            claimedPaths = claimedPaths
+        )
+        if (safFile != null) return safFile
+
+        // 3. MediaStore Audio fallback when READ_MEDIA_AUDIO / READ_EXTERNAL_STORAGE is granted
+        if (allowMediaStore) {
+            return findAndCopyVoiceNoteFromMediaStore(
+                targetTimestamp = targetTimestamp,
+                windowMillis = windowMillis,
+                claimedPaths = claimedPaths
+            )
+        }
+
+        return null
+    }
+
+    private suspend fun isSourceAudioAlreadyClaimed(
+        fileName: String,
+        sizeBytes: Long,
+        lastModifiedMillis: Long,
+        claimedPaths: Set<String>
+    ): Boolean {
+        if (claimedPaths.isEmpty() || sizeBytes <= 0L || lastModifiedMillis <= 0L) return false
+        return try {
+            val existing = mediaDao.findByMetadata(fileName, sizeBytes, lastModifiedMillis)
+            existing != null && !existing.privateStoragePath.isNullOrBlank() && existing.privateStoragePath in claimedPaths
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    internal fun resolveVoiceNoteAudioRoots(baseDir: File, packageName: String?): List<File> {
+        val orderedNames = if (packageName == NotificationMessageEntity.PKG_WHATSAPP_BUSINESS) {
+            listOf(
+                "WhatsApp Business Voice Notes",
+                "WhatsApp Business Audio",
+                "WhatsApp Voice Notes",
+                "WhatsApp Audio"
+            )
+        } else {
+            listOf(
+                "WhatsApp Voice Notes",
+                "WhatsApp Audio",
+                "WhatsApp Business Voice Notes",
+                "WhatsApp Business Audio"
+            )
+        }
+        val list = mutableListOf<File>()
+        if (baseDir.name.contains("Voice Notes", ignoreCase = true) ||
+            baseDir.name.contains("Audio", ignoreCase = true)
+        ) {
+            list.add(baseDir)
+        }
+        orderedNames.forEach { name -> list.add(File(baseDir, name)) }
+        return list.distinctBy { it.absolutePath }
+    }
+
+    internal fun collectVoiceNoteCandidatesFromStandardDirs(
+        baseDirs: List<File>,
+        targetTimestamp: Long,
+        windowMillis: Long,
+        packageName: String? = null,
+        latestWeeklyOnly: Boolean = false
+    ): List<File> {
+        val candidates = mutableListOf<File>()
+        for (baseDir in baseDirs) {
+            val roots = resolveVoiceNoteAudioRoots(baseDir, packageName)
+            for (root in roots) {
+                if (!root.exists() || !root.canRead() || !root.isDirectory) continue
+                val children = root.listFiles() ?: continue
+
+                // Any direct audio files (e.g. WhatsApp Audio root)
+                children.filter { file ->
+                    file.isFile &&
+                        !file.name.startsWith(".") &&
+                        file.length() > 0L &&
+                        NotificationMediaExtractor.isPlayableAudioPath(file.name)
+                }.forEach { candidates.add(it) }
+
+                // Traverse weekly subfolders newest-first (e.g. 202649 before 202648), skipping Sent/
+                val subDirs = children.filter { dir ->
+                    dir.isDirectory &&
+                        !dir.name.startsWith(".") &&
+                        !dir.name.equals("Sent", ignoreCase = true) &&
+                        !dir.name.equals(".Statuses", ignoreCase = true)
+                }.sortedByDescending { it.name }
+
+                val dirsToScan = if (latestWeeklyOnly) subDirs.take(3) else subDirs
+                for (subDir in dirsToScan) {
+                    collectAudioFromSubtree(subDir, depth = 1, maxDepth = 3, out = candidates)
+                }
+            }
+        }
+
+        val filtered = candidates.filter { file ->
+            if (targetTimestamp <= 0L || windowMillis <= 0L) {
+                true
+            } else {
+                kotlin.math.abs(file.lastModified() - targetTimestamp) <= windowMillis
+            }
+        }
+
+        return filtered.sortedWith(
+            compareByDescending<File> { it.extension.equals("opus", ignoreCase = true) }
+                .thenBy { if (targetTimestamp > 0L) kotlin.math.abs(it.lastModified() - targetTimestamp) else 0L }
+                .thenByDescending { it.lastModified() }
+        )
+    }
+
+    private fun collectAudioFromSubtree(dir: File, depth: Int, maxDepth: Int, out: MutableList<File>) {
+        if (depth > maxDepth || !dir.exists() || !dir.canRead()) return
+        val entries = dir.listFiles() ?: return
+        for (entry in entries) {
+            if (entry.name.startsWith(".")) continue
+            if (entry.isFile && entry.length() > 0L && NotificationMediaExtractor.isPlayableAudioPath(entry.name)) {
+                out.add(entry)
+            } else if (entry.isDirectory &&
+                depth < maxDepth &&
+                !entry.name.equals("Sent", ignoreCase = true) &&
+                !entry.name.equals(".Statuses", ignoreCase = true)
+            ) {
+                collectAudioFromSubtree(entry, depth + 1, maxDepth, out)
+            }
+        }
+    }
+
+    private data class SafAudioMatch(
+        val treeUri: Uri,
+        val docUri: Uri,
+        val name: String,
+        val lastModified: Long,
+        val sizeBytes: Long
+    )
+
+    private suspend fun findAndCopyVoiceNoteFromSafFolders(
+        targetTimestamp: Long,
+        windowMillis: Long,
+        claimedPaths: Set<String>
+    ): File? {
+        val folders = try {
+            folderDao.getAutoScanFolders()
+        } catch (_: Throwable) {
+            return null
+        }
+        if (folders.isEmpty()) return null
+
+        val matches = mutableListOf<SafAudioMatch>()
+        for (folder in folders) {
+            val treeUri = try {
+                Uri.parse(folder.treeUriString)
+            } catch (_: Throwable) {
+                continue
+            }
+            val rootDocId = try {
+                DocumentsContract.getTreeDocumentId(treeUri)
+            } catch (_: Throwable) {
+                continue
+            }
+            val rootDirUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            collectSafAudioCandidates(
+                treeUri = treeUri,
+                dirUri = rootDirUri,
+                dirName = folder.displayName,
+                depth = 0,
+                maxDepth = 3,
+                targetTimestamp = targetTimestamp,
+                windowMillis = windowMillis,
+                out = matches
+            )
+        }
+
+        val sorted = matches.sortedWith(
+            compareByDescending<SafAudioMatch> { it.name.endsWith(".opus", ignoreCase = true) }
+                .thenBy { if (targetTimestamp > 0L) kotlin.math.abs(it.lastModified - targetTimestamp) else 0L }
+                .thenByDescending { it.lastModified }
+        )
+
+        for (match in sorted) {
+            if (isSourceAudioAlreadyClaimed(match.name, match.sizeBytes, match.lastModified, claimedPaths)) {
+                continue
+            }
+            val copied = copyStreamToVoiceNotesDir(
+                inputProvider = { context.contentResolver.openInputStream(match.docUri) },
+                rawFileName = match.name,
+                timestampMillis = if (match.lastModified > 0L) match.lastModified else targetTimestamp
+            )
+            if (copied != null) return copied
+        }
+        return null
+    }
+
+    private fun collectSafAudioCandidates(
+        treeUri: Uri,
+        dirUri: Uri,
+        dirName: String,
+        depth: Int,
+        maxDepth: Int,
+        targetTimestamp: Long,
+        windowMillis: Long,
+        out: MutableList<SafAudioMatch>
+    ) {
+        if (depth > maxDepth) return
+        val childrenUri = try {
+            val docId = DocumentsContract.getDocumentId(dirUri)
+            DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        } catch (_: Throwable) {
+            return
+        }
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+            DocumentsContract.Document.COLUMN_SIZE
+        )
+        val subDirs = mutableListOf<Pair<String, String>>()
+        try {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                while (cursor.moveToNext()) {
+                    val childId = if (idIdx >= 0) cursor.getString(idIdx) ?: continue else continue
+                    val childName = if (nameIdx >= 0) cursor.getString(nameIdx) ?: continue else continue
+                    if (childName.startsWith(".")) continue
+                    val childMime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
+                    val childMod = if (modIdx >= 0) cursor.getLong(modIdx) else 0L
+                    val childSize = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+
+                    if (childMime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        val isRelevantBranch = if (depth == 0 && (dirName.equals("Media", ignoreCase = true) || dirName.contains("WhatsApp", ignoreCase = true) && !dirName.contains("Voice", ignoreCase = true) && !dirName.contains("Audio", ignoreCase = true))) {
+                            childName.contains("Voice Notes", ignoreCase = true) || childName.contains("Audio", ignoreCase = true)
+                        } else {
+                            !childName.equals("Sent", ignoreCase = true) && !childName.equals(".Statuses", ignoreCase = true)
+                        }
+                        if (isRelevantBranch) {
+                            subDirs.add(childId to childName)
+                        }
+                    } else if (childSize > 0L && NotificationMediaExtractor.isPlayableAudioPath(childName)) {
+                        val inWindow = targetTimestamp <= 0L || windowMillis <= 0L ||
+                            kotlin.math.abs(childMod - targetTimestamp) <= windowMillis
+                        if (inWindow) {
+                            val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                            out.add(SafAudioMatch(treeUri, fileUri, childName, childMod, childSize))
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            return
+        }
+
+        // Traverse newest weekly subfolders (e.g. 202649) first
+        subDirs.sortedByDescending { it.second }
+            .take(4)
+            .forEach { (childId, childName) ->
+                val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                collectSafAudioCandidates(
+                    treeUri = treeUri,
+                    dirUri = childUri,
+                    dirName = childName,
+                    depth = depth + 1,
+                    maxDepth = maxDepth,
+                    targetTimestamp = targetTimestamp,
+                    windowMillis = windowMillis,
+                    out = out
+                )
+            }
+    }
+
+    private suspend fun findAndCopyVoiceNoteFromMediaStore(
+        targetTimestamp: Long,
+        windowMillis: Long,
+        claimedPaths: Set<String>
+    ): File? {
+        val minSec = if (targetTimestamp > 0L && windowMillis > 0L) (targetTimestamp - windowMillis) / 1000L else 0L
+        val maxSec = if (targetTimestamp > 0L && windowMillis > 0L) (targetTimestamp + windowMillis) / 1000L else Long.MAX_VALUE
+        val projection = buildList {
+            add(MediaStore.Audio.Media._ID)
+            add(MediaStore.Audio.Media.DISPLAY_NAME)
+            add(MediaStore.Audio.Media.DATE_MODIFIED)
+            add(MediaStore.Audio.Media.SIZE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Audio.Media.RELATIVE_PATH)
+            }
+        }.toTypedArray()
+
+        val selection = if (minSec > 0L) {
+            "${MediaStore.Audio.Media.DATE_MODIFIED} >= ? AND ${MediaStore.Audio.Media.DATE_MODIFIED} <= ?"
+        } else null
+        val selectionArgs = if (minSec > 0L) arrayOf(minSec.toString(), maxSec.toString()) else null
+        val sortOrder = "${MediaStore.Audio.Media.DATE_MODIFIED} DESC"
+
+        data class MsAudio(val uri: Uri, val name: String, val modMillis: Long, val size: Long, val isWhatsApp: Boolean)
+        val candidates = mutableListOf<MsAudio>()
+        try {
+            context.contentResolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                sortOrder
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
+                val nameIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                val modIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_MODIFIED)
+                val sizeIdx = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
+                val relIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+                } else -1
+                while (cursor.moveToNext() && candidates.size < 25) {
+                    val id = if (idIdx >= 0) cursor.getLong(idIdx) else continue
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: continue else continue
+                    if (!NotificationMediaExtractor.isPlayableAudioPath(name)) continue
+                    val modMillis = if (modIdx >= 0) cursor.getLong(modIdx) * 1000L else 0L
+                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                    val rel = if (relIdx >= 0) cursor.getString(relIdx) ?: "" else ""
+                    if (size <= 0L || rel.contains("/Sent", ignoreCase = true)) continue
+                    val isWa = rel.contains("WhatsApp", ignoreCase = true) || name.startsWith("PTT-", ignoreCase = true)
+                    val contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                    candidates.add(MsAudio(contentUri, name, modMillis, size, isWa))
+                }
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+
+        val ordered = candidates.sortedWith(
+            compareByDescending<MsAudio> { it.isWhatsApp }
+                .thenByDescending { it.name.endsWith(".opus", ignoreCase = true) }
+                .thenBy { if (targetTimestamp > 0L) kotlin.math.abs(it.modMillis - targetTimestamp) else 0L }
+        )
+        for (item in ordered) {
+            if (isSourceAudioAlreadyClaimed(item.name, item.size, item.modMillis, claimedPaths)) {
+                continue
+            }
+            val copied = copyStreamToVoiceNotesDir(
+                inputProvider = { context.contentResolver.openInputStream(item.uri) },
+                rawFileName = item.name,
+                timestampMillis = if (item.modMillis > 0L) item.modMillis else targetTimestamp
+            )
+            if (copied != null) return copied
+        }
+        return null
+    }
+
+    private fun copyStreamToVoiceNotesDir(
+        inputProvider: () -> java.io.InputStream?,
+        rawFileName: String,
+        timestampMillis: Long
+    ): File? {
+        val voiceDir = getVoiceNotesStorageDir()
+        val sanitized = MediaHelper.sanitizeFileName(rawFileName).let { clean ->
+            if (clean.contains('.')) clean else "$clean.opus"
+        }
+        val stamp = if (timestampMillis > 0L) timestampMillis else System.currentTimeMillis()
+        val tempFile = File(voiceDir, "temp_${System.currentTimeMillis()}_$sanitized")
+        return try {
+            var bytesWritten = 0L
+            val input = inputProvider() ?: return null
+            input.use { stream ->
+                FileOutputStream(tempFile).use { output ->
+                    val buffer = ByteArray(8192)
+                    var read: Int
+                    while (stream.read(buffer).also { read = it } != -1) {
+                        output.write(buffer, 0, read)
+                        bytesWritten += read
+                    }
+                    output.flush()
+                }
+            }
+            if (bytesWritten <= 0L || !tempFile.exists()) {
+                tempFile.delete()
+                return null
+            }
+            var finalFile = File(voiceDir, "${stamp}_$sanitized")
+            if (finalFile.exists()) {
+                finalFile = File(voiceDir, "${stamp}_${System.nanoTime() % 100000}_$sanitized")
+            }
+            if (!tempFile.renameTo(finalFile)) {
+                tempFile.copyTo(finalFile, overwrite = true)
+                tempFile.delete()
+            }
+            if (timestampMillis > 0L) {
+                try {
+                    finalFile.setLastModified(timestampMillis)
+                } catch (_: Throwable) {}
+            }
+            finalFile
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed copying voice note to internal storage: ${e.message}")
+            if (tempFile.exists()) {
+                try { tempFile.delete() } catch (_: Throwable) {}
+            }
+            null
+        }
     }
 
     suspend fun syncAndRecalculateMedia(): SyncResult = withContext(Dispatchers.IO) {
@@ -1839,6 +3605,12 @@ open class MediaRepository(
     companion object {
         private const val TAG = "MediaRepository"
         private const val KEY_CLEARED_AT_MILLIS = "key_media_cleared_at_millis"
+        const val VOICE_NOTES_DIR_NAME = "voice_notes"
+        const val VOICE_NOTE_ARRIVAL_WINDOW_MS = 30_000L
+        const val VIEW_ONCE_ARRIVAL_WINDOW_MS = 15_000L
+        const val VOICE_NOTE_TAP_WINDOW_MS = 60_000L
+        const val VOICE_NOTE_LOOKUP_TIMEOUT_MS = 12_000L
+        const val VOICE_NOTE_NOT_FOUND_MESSAGE = "Voice note not found — make sure WhatsApp media auto-download is enabled"
         const val STRICT_LINK_WINDOW_MS = 25_000L
     }
 }

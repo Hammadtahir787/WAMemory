@@ -36,14 +36,16 @@ data class ConversationFilterCounts(
     val igCount: Int,
     val deletedChatsCount: Int,
     val editedChatsCount: Int,
-    val callChatsCount: Int = 0
+    val callChatsCount: Int = 0,
+    val viewOnceChatsCount: Int = 0
 )
 
 data class ConversationDetailStats(
     val totalCount: Int,
     val deletedCount: Int,
     val editedCount: Int,
-    val callsCount: Int = 0
+    val callsCount: Int = 0,
+    val viewOnceCount: Int = 0
 )
 
 data class ThreadIdentityProjection(
@@ -266,7 +268,8 @@ interface NotificationDao {
                           OR messageText IN ('This message was deleted', 'You deleted this message', 'Message deleted', 'Unsent a message', 'This message was unsent', 'Unsent an attachment') 
                      THEN 1 ELSE 0 END) AS deletedCount,
             SUM(CASE WHEN isEdited = 1 OR status = 'EDITED' OR (originalText IS NOT NULL AND originalText != '') THEN 1 ELSE 0 END) AS editedCount,
-            SUM(CASE WHEN status = 'CALL_LOG' THEN 1 ELSE 0 END) AS callsCount
+            SUM(CASE WHEN status = 'CALL_LOG' THEN 1 ELSE 0 END) AS callsCount,
+            SUM(CASE WHEN isViewOnce = 1 OR messageText LIKE '%①%' OR LOWER(messageText) LIKE '%view once%' THEN 1 ELSE 0 END) AS viewOnceCount
         FROM notification_messages
         WHERE conversationId = :conversationId
           AND senderName != 'You' COLLATE NOCASE AND senderName != 'Me' COLLATE NOCASE
@@ -283,7 +286,8 @@ interface NotificationDao {
           AND (:filterMode = 'ALL'
                OR (:filterMode = 'DELETED' AND (status = 'DELETED_NOTICE' OR mediaTypeHint = 'DELETED_NOTICE' OR messageText IN ('This message was deleted', 'You deleted this message', 'Message deleted', 'Unsent a message', 'This message was unsent', 'Unsent an attachment')))
                OR (:filterMode = 'EDITED' AND (isEdited = 1 OR status = 'EDITED' OR (originalText IS NOT NULL AND originalText != '')))
-               OR (:filterMode = 'CALLS' AND status = 'CALL_LOG'))
+               OR (:filterMode = 'CALLS' AND status = 'CALL_LOG')
+               OR (:filterMode = 'VIEW_ONCE' AND (isViewOnce = 1 OR messageText LIKE '%①%' OR LOWER(messageText) LIKE '%view once%')))
           AND (:query = '' OR messageText LIKE '%' || :query || '%' OR senderName LIKE '%' || :query || '%')
         ORDER BY CASE WHEN timestamp > 0 THEN timestamp ELSE postTimeMillis END DESC, id DESC
     """)
@@ -303,7 +307,8 @@ interface NotificationDao {
                           OR messageText IN ('This message was deleted', 'You deleted this message', 'Message deleted', 'Unsent a message', 'This message was unsent', 'Unsent an attachment') 
                      THEN 1 ELSE 0 END) AS deletedCount,
             SUM(CASE WHEN isEdited = 1 OR status = 'EDITED' OR (originalText IS NOT NULL AND originalText != '') THEN 1 ELSE 0 END) AS editedCount,
-            SUM(CASE WHEN status = 'CALL_LOG' THEN 1 ELSE 0 END) AS callsCount
+            SUM(CASE WHEN status = 'CALL_LOG' THEN 1 ELSE 0 END) AS callsCount,
+            SUM(CASE WHEN isViewOnce = 1 OR messageText LIKE '%①%' OR LOWER(messageText) LIKE '%view once%' THEN 1 ELSE 0 END) AS viewOnceCount
         FROM notification_messages
         WHERE (
             (:conversationId != '' AND conversationId = :conversationId)
@@ -347,6 +352,7 @@ interface NotificationDao {
                 OR messageText LIKE '%photo%' OR messageText LIKE '%video%' OR messageText LIKE '%audio%' OR messageText LIKE '%voice%'
             ))
         )
+          AND isViewOnce = 0
           AND (thumbnailPath IS NULL OR thumbnailPath LIKE '%_icon.webp' OR thumbnailPath LIKE '%_large_icon_big.webp')
           AND (:conversationTitle IS NULL OR conversationTitle = :conversationTitle COLLATE NOCASE)
           AND senderName != 'You' COLLATE NOCASE AND senderName != 'Me' COLLATE NOCASE
@@ -365,11 +371,29 @@ interface NotificationDao {
     @Query("""
         SELECT COUNT(DISTINCT conversationId) FROM notification_messages
         WHERE (
-            (mediaTypeHint = 'PHOTO' AND :mediaType = 'IMAGE')
-            OR (mediaTypeHint = 'VIDEO' AND :mediaType = 'VIDEO')
-            OR (mediaTypeHint IN ('VOICE', 'AUDIO') AND :mediaType = 'AUDIO')
+            (
+                mediaTypeHint = 'PHOTO'
+                AND :mediaType = 'IMAGE'
+                AND (thumbnailPath IS NULL OR thumbnailPath = '' OR thumbnailPath LIKE '%_icon.webp' OR thumbnailPath LIKE '%_large_icon_big.webp')
+            )
+            OR (
+                :mediaType = 'IMAGE'
+                AND isViewOnce = 1
+                AND (viewOnceLocalPath IS NULL OR viewOnceLocalPath = '')
+                AND (mediaTypeHint = 'PHOTO' OR mediaTypeHint IS NULL OR mediaTypeHint = 'NONE')
+            )
+            OR (
+                mediaTypeHint = 'VIDEO'
+                AND :mediaType = 'VIDEO'
+                AND (thumbnailPath IS NULL OR thumbnailPath = '' OR thumbnailPath LIKE '%_icon.webp' OR thumbnailPath LIKE '%_large_icon_big.webp')
+            )
+            OR (
+                mediaTypeHint IN ('VOICE', 'AUDIO')
+                AND :mediaType = 'AUDIO'
+                AND (thumbnailPath IS NULL OR thumbnailPath = '' OR thumbnailPath LIKE '%_icon.webp' OR thumbnailPath LIKE '%_large_icon_big.webp')
+            )
         )
-          AND (thumbnailPath IS NULL OR thumbnailPath = '' OR thumbnailPath LIKE '%_icon.webp' OR thumbnailPath LIKE '%_large_icon_big.webp')
+          AND NOT (isViewOnce = 1 AND viewOnceLocalPath IS NOT NULL AND viewOnceLocalPath != '')
           AND senderName != 'You' COLLATE NOCASE AND senderName != 'Me' COLLATE NOCASE
           AND timestamp BETWEEN :minTime AND :maxTime
     """)
@@ -385,11 +409,20 @@ interface NotificationDao {
     @Query("UPDATE notification_messages SET thumbnailPath = NULL WHERE id IN (:ids)")
     suspend fun clearThumbnailByIds(ids: List<Long>): Int
 
+    @Query("SELECT * FROM notification_messages WHERE isViewOnce = 1 AND viewOnceLocalPath IS NOT NULL AND viewOnceLocalPath != ''")
+    suspend fun getViewOnceMessagesWithLocalPath(): List<NotificationMessageEntity>
+
+    @Query("UPDATE notification_messages SET viewOnceLocalPath = NULL WHERE id IN (:ids)")
+    suspend fun clearViewOnceLocalPathByIds(ids: List<Long>): Int
+
     @Query("SELECT COUNT(*) FROM notification_messages WHERE thumbnailPath = :filePath")
     suspend fun countMessagesWithThumbnail(filePath: String): Int
 
     @Query("SELECT thumbnailPath FROM notification_messages WHERE thumbnailPath IS NOT NULL")
     suspend fun getAllLinkedThumbnailPaths(): List<String>
+
+    @Query("SELECT viewOnceLocalPath FROM notification_messages WHERE viewOnceLocalPath IS NOT NULL AND viewOnceLocalPath != ''")
+    suspend fun getAllLinkedViewOncePaths(): List<String>
 
     @Query("SELECT * FROM notification_messages WHERE (mediaTypeHint IN ('PHOTO', 'VIDEO', 'VOICE', 'AUDIO') OR status = 'DELETED_NOTICE') AND (thumbnailPath IS NULL OR thumbnailPath = '') ORDER BY timestamp DESC LIMIT :limit")
     suspend fun getUnlinkedMediaNotifications(limit: Int = 200): List<NotificationMessageEntity>
@@ -515,7 +548,8 @@ interface NotificationDao {
                               OR messageText IN ('This message was deleted', 'You deleted this message', 'Message deleted', 'Unsent a message', 'This message was unsent', 'Unsent an attachment') 
                          THEN 1 ELSE 0 END) AS deletedCount,
                 SUM(CASE WHEN isEdited = 1 THEN 1 ELSE 0 END) AS editedCount,
-                MAX(CASE WHEN status = 'CALL_LOG' THEN 1 ELSE 0 END) AS hasCallLogs
+                MAX(CASE WHEN status = 'CALL_LOG' THEN 1 ELSE 0 END) AS hasCallLogs,
+                MAX(CASE WHEN isViewOnce = 1 OR messageText LIKE '%①%' OR LOWER(messageText) LIKE '%view once%' THEN 1 ELSE 0 END) AS hasViewOnce
             FROM notification_messages
             WHERE senderName != 'You' COLLATE NOCASE AND senderName != 'Me' COLLATE NOCASE
               AND conversationTitle != 'You' COLLATE NOCASE AND conversationTitle != 'Me' COLLATE NOCASE
@@ -527,7 +561,8 @@ interface NotificationDao {
                OR (:filterMode = 'INSTAGRAM' AND m.packageName = 'com.instagram.android')
                OR (:filterMode = 'DELETED' AND c.hasDeletedMessages = 1)
                OR (:filterMode = 'EDITED' AND c.hasEditedMessages = 1)
-               OR (:filterMode = 'CALLS' AND c.hasCallLogs = 1))
+               OR (:filterMode = 'CALLS' AND c.hasCallLogs = 1)
+               OR (:filterMode = 'VIEW_ONCE' AND c.hasViewOnce = 1))
           AND (:query = '' OR m.conversationTitle LIKE '%' || :query || '%' OR m.messageText LIKE '%' || :query || '%')
         ORDER BY
             CASE WHEN (m.conversationId IN (:pinnedKeys) OR (m.packageName || '|' || m.conversationTitle) IN (:pinnedKeys)) THEN 0 ELSE 1 END ASC,
@@ -551,7 +586,8 @@ interface NotificationDao {
             SUM(CASE WHEN packageName = 'com.instagram.android' THEN 1 ELSE 0 END) AS igCount,
             SUM(CASE WHEN hasDeletedMessages = 1 THEN 1 ELSE 0 END) AS deletedChatsCount,
             SUM(CASE WHEN hasEditedMessages = 1 THEN 1 ELSE 0 END) AS editedChatsCount,
-            SUM(CASE WHEN hasCallLogs = 1 THEN 1 ELSE 0 END) AS callChatsCount
+            SUM(CASE WHEN hasCallLogs = 1 THEN 1 ELSE 0 END) AS callChatsCount,
+            SUM(CASE WHEN hasViewOnce = 1 THEN 1 ELSE 0 END) AS viewOnceChatsCount
         FROM (
             SELECT
                 packageName,
@@ -562,7 +598,8 @@ interface NotificationDao {
                               OR messageText IN ('This message was deleted', 'You deleted this message', 'Message deleted', 'Unsent a message', 'This message was unsent', 'Unsent an attachment') 
                          THEN 1 ELSE 0 END) AS hasDeletedMessages,
                 MAX(CASE WHEN isEdited = 1 THEN 1 ELSE 0 END) AS hasEditedMessages,
-                MAX(CASE WHEN status = 'CALL_LOG' THEN 1 ELSE 0 END) AS hasCallLogs
+                MAX(CASE WHEN status = 'CALL_LOG' THEN 1 ELSE 0 END) AS hasCallLogs,
+                MAX(CASE WHEN isViewOnce = 1 OR messageText LIKE '%①%' OR LOWER(messageText) LIKE '%view once%' THEN 1 ELSE 0 END) AS hasViewOnce
             FROM notification_messages
             WHERE senderName != 'You' COLLATE NOCASE AND senderName != 'Me' COLLATE NOCASE
               AND conversationTitle != 'You' COLLATE NOCASE AND conversationTitle != 'Me' COLLATE NOCASE

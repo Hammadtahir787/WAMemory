@@ -165,6 +165,9 @@ class WAMemoryApplication : Application(), ImageLoaderFactory {
                 try {
                     mediaRepository.repairCrossChatMediaLinks()
                 } catch (_: Exception) {}
+                try {
+                    mediaRepository.cleanupInvalidViewOnceAvatars()
+                } catch (_: Exception) {}
                 settingsRepository.setStartupMaintenanceVersion(STARTUP_MAINTENANCE_VERSION)
             }
         }
@@ -191,7 +194,7 @@ class WAMemoryApplication : Application(), ImageLoaderFactory {
 
     companion object {
         const val CHANNEL_ID_ALERTS = "wamemory_alerts_channel"
-        private const val STARTUP_MAINTENANCE_VERSION = 10
+        private const val STARTUP_MAINTENANCE_VERSION = 11
 
         lateinit var instance: WAMemoryApplication
             private set

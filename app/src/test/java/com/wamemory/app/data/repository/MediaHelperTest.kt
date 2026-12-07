@@ -101,4 +101,13 @@ class MediaHelperTest {
         assertFalse(sanitized.contains(".."))
         assertTrue(sanitized.endsWith("image.jpg"))
     }
+
+    @Test
+    fun resolveAudioMimeHint_mapsWhatsAppOpusAndOggToAudioOgg() {
+        assertEquals("audio/ogg", com.wamemory.app.ui.components.resolveAudioMimeHint("PTT-20261207-WA0001.opus", "audio/opus"))
+        assertEquals("audio/ogg", com.wamemory.app.ui.components.resolveAudioMimeHint("voice_note.oga", "audio/*"))
+        assertEquals("audio/mp4", com.wamemory.app.ui.components.resolveAudioMimeHint("AUD-20261207-WA0002.m4a", "audio/*"))
+        assertEquals("audio/ogg", MediaHelper.getMimeType("voice_note.oga"))
+        assertTrue(MediaHelper.isSupportedMedia("voice_note.oga", null))
+    }
 }

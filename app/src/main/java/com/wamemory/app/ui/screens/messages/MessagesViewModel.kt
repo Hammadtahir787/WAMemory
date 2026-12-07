@@ -12,6 +12,7 @@ import com.wamemory.app.data.local.dao.ConversationFilterCounts
 import com.wamemory.app.data.local.dao.ConversationSummary
 import com.wamemory.app.data.local.entity.BookmarkEntity
 import com.wamemory.app.data.local.entity.NotificationMessageEntity
+import com.wamemory.app.data.repository.VoiceNoteLookupResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -296,6 +297,26 @@ class MessagesViewModel(application: Application) : AndroidViewModel(application
                 notificationRepo.updateThumbnailPath(message.id, audioPath)
             }
             onResult(audioPath, !hasFolders)
+        }
+    }
+
+    fun findPlayableAudioWithStatus(
+        message: NotificationMessageEntity,
+        onResult: (VoiceNoteLookupResult) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = app.mediaRepository.findPlayableAudioResult(
+                timestamp = message.timestamp,
+                conversationTitle = message.conversationTitle,
+                packageName = message.packageName,
+                existingPath = message.thumbnailPath,
+                messageId = message.id
+            )
+            val audioPath = result.filePath
+            if (!audioPath.isNullOrBlank() && message.thumbnailPath.isNullOrBlank()) {
+                notificationRepo.updateThumbnailPath(message.id, audioPath)
+            }
+            onResult(result)
         }
     }
 

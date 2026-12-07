@@ -13,7 +13,7 @@ object MediaHelper {
     )
 
     private val SUPPORTED_AUDIO_EXTENSIONS = setOf(
-        "opus", "ogg", "mp3", "m4a", "aac", "wav", "amr", "flac"
+        "opus", "ogg", "oga", "mp3", "m4a", "aac", "wav", "amr", "flac"
     )
 
     private val SUPPORTED_DOC_EXTENSIONS = setOf(
@@ -130,12 +130,13 @@ object MediaHelper {
             "webm" -> "video/webm"
             "m4v" -> "video/x-m4v"
             "opus" -> "audio/opus"
-            "ogg" -> "audio/ogg"
+            "ogg", "oga" -> "audio/ogg"
             "mp3" -> "audio/mpeg"
             "m4a" -> "audio/mp4"
             "aac" -> "audio/aac"
             "wav" -> "audio/wav"
             "amr" -> "audio/amr"
+            "flac" -> "audio/flac"
             "pdf" -> "application/pdf"
             "doc" -> "application/msword"
             "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"

@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Videocam
@@ -94,10 +95,16 @@ import com.wamemory.app.ui.components.PlatformBadge
 import com.wamemory.app.data.local.dao.ConversationDetailStats
 import com.wamemory.app.data.local.entity.MediaFileEntity
 import com.wamemory.app.data.local.entity.NotificationMessageEntity
+import com.wamemory.app.data.repository.MediaRepository
+import com.wamemory.app.service.NotificationParser
 import com.wamemory.app.ui.components.MessageBubble
+import com.wamemory.app.ui.components.ViewOnceDisplayState
 import com.wamemory.app.ui.components.VoiceNotePlayer
+import com.wamemory.app.ui.components.resolveViewOnceDisplayState
+import com.wamemory.app.util.NotificationMediaExtractor
 import com.wamemory.app.util.AvatarHelper
 import com.wamemory.app.util.DateFormatters
+import com.wamemory.app.util.VoiceNotePermissionHelper
 import kotlinx.coroutines.flow.first
 import com.wamemory.app.ui.theme.AiBlue
 import com.wamemory.app.ui.theme.AiTeal
@@ -173,12 +180,71 @@ fun ConversationDetailScreen(
     var pendingVideoMessage by remember { mutableStateOf<NotificationMessageEntity?>(null) }
     var pendingVideoFile by remember { mutableStateOf<File?>(null) }
     var activeAudioMedia by remember { mutableStateOf<MediaFileEntity?>(null) }
+    var isFindingVoiceNote by remember { mutableStateOf(false) }
+    var pendingAudioMessage by remember { mutableStateOf<NotificationMessageEntity?>(null) }
+    var showAudioHelpDialog by remember { mutableStateOf(false) }
+    var audioHelpMissingPermission by remember { mutableStateOf(false) }
+    var audioHelpErrorMessage by remember { mutableStateOf<String?>(null) }
     var showAvatarPreview by remember { mutableStateOf(false) }
     var showCatchMeUpSheet by remember { mutableStateOf(false) }
     var catchMeUpWindow by remember { mutableStateOf(MessagesViewModel.CatchMeUpWindow.LAST_24H) }
     var scrollTargetMessageId by remember(targetMessageId) { mutableStateOf(targetMessageId) }
     val catchMeUpSummary by viewModel.catchMeUpSummary.collectAsStateWithLifecycle()
     val isSummarizing by viewModel.isSummarizing.collectAsStateWithLifecycle()
+
+    val resolveAndPlayAudio: (NotificationMessageEntity, File?) -> Unit = { msg, directFile ->
+        val validDirect = directFile?.takeIf { it.exists() && it.length() > 0L }
+        if (validDirect != null) {
+            activeAudioMedia = resolvePlayableAudioMedia(validDirect.absolutePath, msg.timestamp)
+        } else if (!isFindingVoiceNote) {
+            pendingAudioMessage = msg
+            isFindingVoiceNote = true
+            audioHelpErrorMessage = null
+            viewModel.findPlayableAudioWithStatus(msg) { result ->
+                isFindingVoiceNote = false
+                val resolved = result.filePath?.let { path ->
+                    resolvePlayableAudioMedia(path, msg.timestamp)
+                }
+                if (resolved != null) {
+                    showAudioHelpDialog = false
+                    pendingAudioMessage = null
+                    activeAudioMedia = resolved
+                } else if (msg.packageName == NotificationMessageEntity.PKG_INSTAGRAM) {
+                    android.widget.Toast.makeText(
+                        context,
+                        result.errorMessage ?: "Instagram voice note audio was not exposed in the notification",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    audioHelpMissingPermission = result.missingPermission
+                    audioHelpErrorMessage = result.errorMessage ?: MediaRepository.VOICE_NOTE_NOT_FOUND_MESSAGE
+                    showAudioHelpDialog = true
+                }
+            }
+        }
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingAudioMessage
+        if (granted && pending != null) {
+            resolveAndPlayAudio(pending, null)
+        } else if (!granted) {
+            audioHelpMissingPermission = true
+            audioHelpErrorMessage = "Grant All Files Access or select the WhatsApp Voice Notes folder so WAMemory can read .opus files."
+            showAudioHelpDialog = true
+        }
+    }
+
+    val allFilesAccessLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val pending = pendingAudioMessage
+        if (pending != null && VoiceNotePermissionHelper.hasAllFilesAccess(context)) {
+            resolveAndPlayAudio(pending, null)
+        }
+    }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -193,11 +259,13 @@ fun ConversationDetailScreen(
             isScanningFolders = true
             viewModel.addFolderAndScan(uri) { newlyArchived ->
                 isScanningFolders = false
-                val pending = pendingVideoMessage
-                if (pending != null) {
-                    viewModel.findPlayableVideo(pending) { newPath, _ ->
+                val pendingVid = pendingVideoMessage
+                val pendingAud = pendingAudioMessage
+                if (pendingVid != null) {
+                    viewModel.findPlayableVideo(pendingVid) { newPath, _ ->
                         if (!newPath.isNullOrBlank()) {
                             showVideoHelpDialog = false
+                            pendingVideoMessage = null
                             onNavigateToVideoPlayer(-1L, newPath)
                         } else {
                             android.widget.Toast.makeText(
@@ -205,6 +273,21 @@ fun ConversationDetailScreen(
                                 "Folder linked ($newlyArchived files archived). Video still not found - make sure it is downloaded in WhatsApp.",
                                 android.widget.Toast.LENGTH_LONG
                             ).show()
+                        }
+                    }
+                } else if (pendingAud != null) {
+                    viewModel.findPlayableAudioWithStatus(pendingAud) { result ->
+                        val resolved = result.filePath?.let { path ->
+                            resolvePlayableAudioMedia(path, pendingAud.timestamp)
+                        }
+                        if (resolved != null) {
+                            showAudioHelpDialog = false
+                            pendingAudioMessage = null
+                            activeAudioMedia = resolved
+                        } else {
+                            audioHelpMissingPermission = result.missingPermission
+                            audioHelpErrorMessage = result.errorMessage ?: MediaRepository.VOICE_NOTE_NOT_FOUND_MESSAGE
+                            showAudioHelpDialog = true
                         }
                     }
                 } else {
@@ -238,6 +321,7 @@ fun ConversationDetailScreen(
     val deletedCount = detailStats.deletedCount
     val editedCount = detailStats.editedCount
     val callsCount = detailStats.callsCount
+    val viewOnceCount = detailStats.viewOnceCount
 
     Column(
         modifier = modifier
@@ -533,6 +617,14 @@ fun ConversationDetailScreen(
                 dotColor = Color(0xFF14B8A6),
                 onClick = { chatFilter = "CALLS" }
             )
+            InChatFilterToggleChip(
+                label = "View Once",
+                count = viewOnceCount,
+                selected = chatFilter == "VIEW_ONCE",
+                accentColor = Color(0xFFF59E0B),
+                dotColor = Color(0xFFF59E0B),
+                onClick = { chatFilter = "VIEW_ONCE" }
+            )
         }
 
         HorizontalDivider(thickness = 0.5.dp, color = DividerColor)
@@ -563,6 +655,7 @@ fun ConversationDetailScreen(
                         "DELETED" -> "No deleted messages found in this chat."
                         "EDITED" -> "No edited messages found in this chat."
                         "CALLS" -> "No call logs recorded in this chat."
+                        "VIEW_ONCE" -> "No View Once messages archived in this chat."
                         else -> "No messages archived yet in this chat."
                     }
                     Text(
@@ -659,26 +752,44 @@ fun ConversationDetailScreen(
                                     ).show()
                                 },
                                 onViewImage = { msg, file ->
-                                    if (file != null && file.exists() && file.length() > 0L) {
-                                        onNavigateToImageViewer(-1L, file.absolutePath)
-                                    } else {
-                                        viewModel.findViewableImage(msg) { realImagePath, noFolder ->
-                                            if (!realImagePath.isNullOrBlank()) {
-                                                onNavigateToImageViewer(-1L, realImagePath)
-                                            } else {
-                                                val isViewOnce = msg.isViewOnce ||
-                                                    msg.messageText.contains("①") ||
-                                                    msg.messageText.contains("view once", ignoreCase = true)
-                                                val messageToast = when {
-                                                    isViewOnce -> "WhatsApp View Once preview was not exposed in the notification"
-                                                    noFolder -> "Connect WhatsApp folder in Settings to view photos"
-                                                    else -> "Photo was deleted before download could complete"
-                                                }
+                                    val isViewOnce = msg.isViewOnce ||
+                                        NotificationParser.isExplicitViewOnceMarker(msg.messageText)
+                                    if (isViewOnce) {
+                                        when (val voState = resolveViewOnceDisplayState(msg)) {
+                                            is ViewOnceDisplayState.Captured -> {
+                                                onNavigateToImageViewer(-1L, voState.file.absolutePath)
+                                            }
+                                            is ViewOnceDisplayState.Fallback -> {
                                                 android.widget.Toast.makeText(
                                                     context,
-                                                    messageToast,
+                                                    "Only metadata was exposed by WhatsApp for this View Once notification",
                                                     android.widget.Toast.LENGTH_SHORT
                                                 ).show()
+                                            }
+                                        }
+                                    } else {
+                                        val savedViewOnceFile = msg.viewOnceLocalPath
+                                            ?.takeIf { !NotificationMediaExtractor.isInvalidViewOncePreviewPath(it) }
+                                            ?.let { File(it) }
+                                            ?.takeIf { it.exists() && it.length() > 0L }
+                                        val directFile = savedViewOnceFile ?: file?.takeIf { it.exists() && it.length() > 0L }
+                                        if (directFile != null) {
+                                            onNavigateToImageViewer(-1L, directFile.absolutePath)
+                                        } else {
+                                            viewModel.findViewableImage(msg) { realImagePath, noFolder ->
+                                                if (!realImagePath.isNullOrBlank()) {
+                                                    onNavigateToImageViewer(-1L, realImagePath)
+                                                } else {
+                                                    val messageToast = when {
+                                                        noFolder -> "Connect WhatsApp folder in Settings to view photos"
+                                                        else -> "Photo was deleted before download could complete"
+                                                    }
+                                                    android.widget.Toast.makeText(
+                                                        context,
+                                                        messageToast,
+                                                        android.widget.Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
                                             }
                                         }
                                     }
@@ -708,74 +819,7 @@ fun ConversationDetailScreen(
                                     }
                                 },
                                 onPlayAudio = { msg, file ->
-                                    if (file != null && file.exists() && file.length() > 0L) {
-                                        activeAudioMedia = MediaFileEntity(
-                                            id = file.absolutePath.hashCode().toLong(),
-                                            uriString = Uri.fromFile(file).toString(),
-                                            fileName = file.name,
-                                            mimeType = "audio/*",
-                                            fileSizeBytes = file.length(),
-                                            dateAddedMillis = file.lastModified(),
-                                            mediaType = MediaFileEntity.TYPE_AUDIO,
-                                            isArchivedToPrivate = true,
-                                            privateStoragePath = file.absolutePath,
-                                            checksumSha256 = ""
-                                        )
-                                    } else {
-                                        android.widget.Toast.makeText(context, "Finding voice note...", android.widget.Toast.LENGTH_SHORT).show()
-                                        viewModel.findPlayableAudio(msg) { audioPath, noFolder ->
-                                            val resolvedMedia: MediaFileEntity? = when {
-                                                audioPath.isNullOrBlank() -> null
-                                                audioPath.startsWith("content://") -> {
-                                                    val decodedName = Uri.parse(audioPath).lastPathSegment
-                                                        ?.substringAfterLast('/')
-                                                        ?: "Voice Note"
-                                                    MediaFileEntity(
-                                                        id = audioPath.hashCode().toLong(),
-                                                        uriString = audioPath,
-                                                        fileName = decodedName,
-                                                        mimeType = "audio/*",
-                                                        fileSizeBytes = 0L,
-                                                        dateAddedMillis = msg.timestamp,
-                                                        mediaType = MediaFileEntity.TYPE_AUDIO,
-                                                        isArchivedToPrivate = false,
-                                                        privateStoragePath = null,
-                                                        checksumSha256 = ""
-                                                    )
-                                                }
-                                                else -> {
-                                                    val audioFile = File(audioPath)
-                                                    if (audioFile.exists() && audioFile.length() > 0L) {
-                                                        MediaFileEntity(
-                                                            id = audioFile.absolutePath.hashCode().toLong(),
-                                                            uriString = Uri.fromFile(audioFile).toString(),
-                                                            fileName = audioFile.name,
-                                                            mimeType = "audio/*",
-                                                            fileSizeBytes = audioFile.length(),
-                                                            dateAddedMillis = audioFile.lastModified(),
-                                                            mediaType = MediaFileEntity.TYPE_AUDIO,
-                                                            isArchivedToPrivate = true,
-                                                            privateStoragePath = audioFile.absolutePath,
-                                                            checksumSha256 = ""
-                                                        )
-                                                    } else null
-                                                }
-                                            }
-                                            if (resolvedMedia != null) {
-                                                activeAudioMedia = resolvedMedia
-                                            } else {
-                                                val toastText = when {
-                                                    msg.packageName == NotificationMessageEntity.PKG_INSTAGRAM ->
-                                                        "Instagram voice note audio was not exposed in the notification"
-                                                    noFolder ->
-                                                        "Connect WhatsApp Media folder in Settings to archive voice notes"
-                                                    else ->
-                                                        "Voice note could not be found in WhatsApp Voice Notes"
-                                                }
-                                                android.widget.Toast.makeText(context, toastText, android.widget.Toast.LENGTH_LONG).show()
-                                            }
-                                        }
-                                    }
+                                    resolveAndPlayAudio(msg, file)
                                 }
                             )
                         }
@@ -982,6 +1026,159 @@ fun ConversationDetailScreen(
                     }
                     TextButton(
                         onClick = { showVideoHelpDialog = false },
+                        enabled = !isScanningFolders
+                    ) {
+                        Text("Close", color = TextMuted)
+                    }
+                }
+            }
+        )
+    }
+
+    if (isFindingVoiceNote) {
+        AlertDialog(
+            onDismissRequest = {},
+            containerColor = CharcoalSurface,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = {
+                Text(
+                    text = "Finding Voice Note...",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp,
+                    color = TextPrimary
+                )
+            },
+            text = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        color = WhatsAppGreen,
+                        strokeWidth = 2.5.dp
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "Checking saved archive and latest WhatsApp Voice Notes weekly subfolder...",
+                        fontSize = 13.sp,
+                        color = TextSecondary,
+                        lineHeight = 18.sp
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { isFindingVoiceNote = false }) {
+                    Text("Dismiss", color = TextMuted)
+                }
+            }
+        )
+    }
+
+    if (showAudioHelpDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!isScanningFolders && !isFindingVoiceNote) showAudioHelpDialog = false },
+            containerColor = CharcoalSurface,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            icon = {
+                Icon(
+                    imageVector = if (audioHelpMissingPermission) Icons.Default.FolderOpen else Icons.Default.Mic,
+                    contentDescription = null,
+                    tint = WhatsAppGreen,
+                    modifier = Modifier.size(32.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = if (audioHelpMissingPermission) "Voice Note Access Required" else "Voice Note Not Found",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 17.sp,
+                    color = TextPrimary
+                )
+            },
+            text = {
+                Column {
+                    Text(
+                        text = if (audioHelpMissingPermission) {
+                            "${audioHelpErrorMessage ?: "Permission required to read WhatsApp Voice Notes."}\n\nGrant All Files Access (recommended) or select this folder:\nAndroid > media > com.whatsapp > WhatsApp > Media > WhatsApp Voice Notes"
+                        } else {
+                            "${audioHelpErrorMessage ?: MediaRepository.VOICE_NOTE_NOT_FOUND_MESSAGE}\n\n• Open WhatsApp > Settings > Storage and data and enable Audio auto-download.\n• Or select your WhatsApp Voice Notes folder manually."
+                        },
+                        fontSize = 13.5.sp,
+                        color = TextSecondary,
+                        lineHeight = 19.sp
+                    )
+                    if (isScanningFolders) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                color = WhatsAppGreen,
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text("Scanning WhatsApp Voice Notes...", fontSize = 12.sp, color = TextMuted)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (audioHelpMissingPermission) {
+                            if (!VoiceNotePermissionHelper.hasAllFilesAccess(context)) {
+                                allFilesAccessLauncher.launch(VoiceNotePermissionHelper.createAllFilesAccessIntent(context))
+                            } else {
+                                folderPickerLauncher.launch(VoiceNotePermissionHelper.buildWhatsAppVoiceNotesInitialUri())
+                            }
+                        } else {
+                            val pending = pendingAudioMessage
+                            if (pending != null) {
+                                showAudioHelpDialog = false
+                                resolveAndPlayAudio(pending, null)
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = WhatsAppGreen),
+                    enabled = !isScanningFolders && !isFindingVoiceNote
+                ) {
+                    Text(
+                        text = if (audioHelpMissingPermission) "Grant All Files Access" else "Retry Scan",
+                        color = Color.Black,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            dismissButton = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (!VoiceNotePermissionHelper.hasAudioReadPermission(context)) {
+                        TextButton(
+                            onClick = {
+                                audioPermissionLauncher.launch(VoiceNotePermissionHelper.getRequiredAudioPermission())
+                            },
+                            enabled = !isScanningFolders
+                        ) {
+                            Text("Audio Perm", color = TealAccent)
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            folderPickerLauncher.launch(VoiceNotePermissionHelper.buildWhatsAppVoiceNotesInitialUri())
+                        },
+                        enabled = !isScanningFolders
+                    ) {
+                        Text("Select Folder", color = TealAccent)
+                    }
+                    TextButton(
+                        onClick = {
+                            showAudioHelpDialog = false
+                            pendingAudioMessage = null
+                        },
                         enabled = !isScanningFolders
                     ) {
                         Text("Close", color = TextMuted)
@@ -1233,5 +1430,40 @@ private fun InChatFilterToggleChip(
             }
         }
     }
+}
+
+private fun resolvePlayableAudioMedia(audioPath: String, fallbackTimestamp: Long): MediaFileEntity? {
+    if (audioPath.isBlank()) return null
+    if (audioPath.startsWith("content://")) {
+        val decodedName = Uri.parse(audioPath).lastPathSegment
+            ?.substringAfterLast('/')
+            ?: "Voice Note"
+        return MediaFileEntity(
+            id = audioPath.hashCode().toLong(),
+            uriString = audioPath,
+            fileName = decodedName,
+            mimeType = "audio/*",
+            fileSizeBytes = 0L,
+            dateAddedMillis = fallbackTimestamp,
+            mediaType = MediaFileEntity.TYPE_AUDIO,
+            isArchivedToPrivate = false,
+            privateStoragePath = null,
+            checksumSha256 = ""
+        )
+    }
+    val audioFile = File(audioPath)
+    if (!audioFile.exists() || audioFile.length() <= 0L) return null
+    return MediaFileEntity(
+        id = audioFile.absolutePath.hashCode().toLong(),
+        uriString = Uri.fromFile(audioFile).toString(),
+        fileName = audioFile.name,
+        mimeType = com.wamemory.app.util.MediaHelper.getMimeType(audioFile.name),
+        fileSizeBytes = audioFile.length(),
+        dateAddedMillis = audioFile.lastModified(),
+        mediaType = MediaFileEntity.TYPE_AUDIO,
+        isArchivedToPrivate = true,
+        privateStoragePath = audioFile.absolutePath,
+        checksumSha256 = ""
+    )
 }
 

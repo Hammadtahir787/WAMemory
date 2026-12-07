@@ -235,9 +235,32 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
                 val isMediaOrViewOnce = targetMediaIndex != -1 || targetEntity?.isViewOnce == true
 
                 val perIndexThumb = HashMap<Int, String>(resolvedEntities.size)
+                val perIndexViewOncePath = HashMap<Int, String>(resolvedEntities.size)
                 var latestMediaEntityIndex = targetMediaIndex
+
                 resolvedEntities.forEachIndexed { idx, entity ->
-                    if (entity.mediaTypeHint in eligibleMediaHints || idx == targetMediaIndex) {
+                    val isWaFamily = entity.packageName == NotificationMessageEntity.PKG_WHATSAPP ||
+                        entity.packageName == NotificationMessageEntity.PKG_WHATSAPP_BUSINESS
+                    val isViewOnceEntity = entity.isViewOnce ||
+                        (entity.status != NotificationMessageEntity.STATUS_DELETED_NOTICE &&
+                            NotificationParser.isExplicitViewOnceMarker(entity.messageText))
+
+                    if (isWaFamily && isViewOnceEntity) {
+                        val voPath = com.wamemory.app.util.NotificationMediaExtractor
+                            .extractViewOncePreview(
+                                context = applicationContext,
+                                sbn = sbn,
+                                entityFingerprint = entity.fingerprint,
+                                messageTimestamp = entity.timestamp.takeIf { it > 0L } ?: sbn.postTime,
+                                postTimeMillis = sbn.postTime,
+                                conversationTitle = entity.conversationTitle.ifBlank { convForAvatar },
+                                senderName = entity.senderName
+                            )
+                        if (!voPath.isNullOrBlank()) {
+                            perIndexViewOncePath[idx] = voPath
+                            if (latestMediaEntityIndex == -1) latestMediaEntityIndex = idx
+                        }
+                    } else if (entity.mediaTypeHint in eligibleMediaHints || idx == targetMediaIndex) {
                         val isLatest = idx == targetMediaIndex || idx == resolvedEntities.lastIndex
                         val perMsgExtracted = com.wamemory.app.util.NotificationMediaExtractor
                             .extractAndSaveThumbnail(
@@ -264,19 +287,24 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
                     // Privacy-safe entity logging: never log sender name, conversation title, or message text
                     AppLog.i(
                         TAG,
-                        "DIAGNOSTIC: Parsed entity pkg=${entity.packageName}, isGroup=${entity.isGroup}, status=${entity.status}, mediaHint=${entity.mediaTypeHint}, fp=$safeFp, textLen=${entity.messageText.length}, hasSender=${entity.senderName.isNotBlank()}, hasConv=${entity.conversationTitle.isNotBlank()}"
+                        "DIAGNOSTIC: Parsed entity pkg=${entity.packageName}, isGroup=${entity.isGroup}, status=${entity.status}, mediaHint=${entity.mediaTypeHint}, isViewOnce=${entity.isViewOnce}, fp=$safeFp, textLen=${entity.messageText.length}, hasSender=${entity.senderName.isNotBlank()}, hasConv=${entity.conversationTitle.isNotBlank()}"
                     )
 
                     val matchedThumb = perIndexThumb[index]
-                    var entityWithThumb = if (matchedThumb != null) {
-                        entity.copy(thumbnailPath = matchedThumb)
-                    } else {
-                        entity
-                    }
+                    val matchedViewOncePath = perIndexViewOncePath[index]
+                    val resolvedIsViewOnce = entity.isViewOnce ||
+                        (entity.status != NotificationMessageEntity.STATUS_DELETED_NOTICE &&
+                            NotificationParser.isExplicitViewOnceMarker(entity.messageText))
+                    var entityWithThumb = entity.copy(
+                        isViewOnce = resolvedIsViewOnce,
+                        thumbnailPath = matchedThumb ?: entity.thumbnailPath,
+                        viewOnceLocalPath = matchedViewOncePath ?: entity.viewOnceLocalPath
+                    )
 
-                    // Upgrade mediaTypeHint if a picture thumbnail was captured for a custom caption / unhinted message
-                    if (matchedThumb != null &&
-                        (entityWithThumb.mediaTypeHint == null || entityWithThumb.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_NONE)) {
+                    // Upgrade mediaTypeHint if a picture thumbnail or View Once photo was captured for an unhinted message
+                    if ((matchedThumb != null || !matchedViewOncePath.isNullOrBlank()) &&
+                        (entityWithThumb.mediaTypeHint == null || entityWithThumb.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_NONE)
+                    ) {
                         val defaultHint = if (entityWithThumb.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
                             (entityWithThumb.messageText.contains("post", ignoreCase = true) || entityWithThumb.messageText.contains("reel", ignoreCase = true))) {
                             NotificationMessageEntity.MEDIA_HINT_VIDEO
@@ -315,6 +343,81 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
                 val shouldAutoScan = app.settingsRepository.settings.value.isAutoMediaScanEnabled ||
                         app.mediaRepository.hasAccessibleMediaSources()
 
+                // Bounded arrival capture for View Once photos when WhatsApp exposes no notification preview
+                entitiesWithThumbs.forEachIndexed { idx, ent ->
+                    val isWaFamily = ent.packageName == NotificationMessageEntity.PKG_WHATSAPP ||
+                        ent.packageName == NotificationMessageEntity.PKG_WHATSAPP_BUSINESS
+                    val needsViewOnceArrivalCapture = isWaFamily &&
+                        ent.isViewOnce &&
+                        ent.viewOnceLocalPath.isNullOrBlank() &&
+                        ent.mediaTypeHint != NotificationMessageEntity.MEDIA_HINT_VIDEO
+                    if (needsViewOnceArrivalCapture) {
+                        val savedId = insertResults.getOrNull(idx)?.takeIf { it > 0L }
+                        if (savedId != null) {
+                            val targetTs = if (ent.timestamp > 0L) ent.timestamp else sbn.postTime
+                            serviceScope.launch {
+                                if (!app.mediaRepository.hasAccessibleImageSources()) {
+                                    return@launch
+                                }
+                                val delays = listOf(500L, 1500L, 3000L)
+                                for ((attempt, waitMs) in delays.withIndex()) {
+                                    kotlinx.coroutines.delay(waitMs)
+                                    try {
+                                        val capturedVoPath = app.mediaRepository.captureViewOnceImageInWindow(
+                                            timestampMillis = targetTs,
+                                            conversationTitle = ent.conversationTitle,
+                                            packageName = ent.packageName,
+                                            messageId = savedId
+                                        )
+                                        if (!capturedVoPath.isNullOrBlank()) {
+                                            AppLog.i(TAG, "Captured View Once image on attempt ${attempt + 1}/${delays.size} -> $capturedVoPath (msgId=$savedId)")
+                                            return@launch
+                                        }
+                                    } catch (e: Exception) {
+                                        AppLog.w(TAG, "View Once image arrival attempt ${attempt + 1} failed: ${e.message}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Dedicated voice note capture loop: wait 2s per attempt (up to 5x = 10s),
+                // match newest .opus within ±30s, copy to filesDir/voice_notes/, and attach to DB message.
+                entitiesWithThumbs.forEachIndexed { idx, ent ->
+                    val isVoiceOrAudio = ent.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_VOICE ||
+                        ent.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_AUDIO
+                    if (isVoiceOrAudio && ent.packageName != NotificationMessageEntity.PKG_INSTAGRAM) {
+                        val savedId = insertResults.getOrNull(idx)?.takeIf { it > 0L }
+                        val targetTs = if (ent.timestamp > 0L) ent.timestamp else sbn.postTime
+                        serviceScope.launch {
+                            val accessStatus = app.mediaRepository.getVoiceNoteAccessStatus()
+                            if (!accessStatus.hasAnyAccess) {
+                                AppLog.d(TAG, "Voice note arrival capture skipped: no All Files, SAF folder, or READ_MEDIA_AUDIO permission")
+                                return@launch
+                            }
+                            repeat(5) { attempt ->
+                                kotlinx.coroutines.delay(2_000L)
+                                try {
+                                    val capturedPath = app.mediaRepository.captureVoiceNoteInWindow(
+                                        timestampMillis = targetTs,
+                                        conversationTitle = ent.conversationTitle,
+                                        packageName = ent.packageName,
+                                        messageId = savedId,
+                                        windowMillis = com.wamemory.app.data.repository.MediaRepository.VOICE_NOTE_ARRIVAL_WINDOW_MS
+                                    )
+                                    if (!capturedPath.isNullOrBlank()) {
+                                        AppLog.i(TAG, "Captured voice note on attempt ${attempt + 1}/5 -> $capturedPath (msgId=$savedId)")
+                                        return@launch
+                                    }
+                                } catch (e: Exception) {
+                                    AppLog.w(TAG, "Voice note capture attempt ${attempt + 1} failed: ${e.message}")
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (hasMedia && shouldAutoScan) {
                     val scanTargetType = when (targetEntity?.mediaTypeHint) {
                         NotificationMessageEntity.MEDIA_HINT_VOICE,
@@ -323,25 +426,27 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
                         NotificationMessageEntity.MEDIA_HINT_PHOTO -> com.wamemory.app.data.local.entity.MediaFileEntity.TYPE_IMAGE
                         else -> null
                     }
-                    AppLog.d(TAG, "Media notification detected (type=$scanTargetType); launching urgent newest-first archive passes")
-                    serviceScope.launch {
-                        val recentCutoff = System.currentTimeMillis() - 10 * 60_000L
-                        val scanIntervals = listOf(0L, 300L, 900L, 2000L, 4500L)
-                        for (waitMs in scanIntervals) {
-                            if (waitMs > 0L) kotlinx.coroutines.delay(waitMs)
-                            try {
-                                val archived = app.mediaRepository.scanAndArchiveFolders(
-                                    targetMediaType = scanTargetType,
-                                    urgentRecentOnlyMillis = recentCutoff
-                                )
-                                if (archived > 0) {
-                                    AppLog.i(TAG, "Urgent pass (wait=${waitMs}ms, type=$scanTargetType) archived $archived incoming media files")
-                                    break
-                                }
-                            } catch (_: Exception) {}
+                    if (scanTargetType != com.wamemory.app.data.local.entity.MediaFileEntity.TYPE_AUDIO) {
+                        AppLog.d(TAG, "Media notification detected (type=$scanTargetType); launching urgent newest-first archive passes")
+                        serviceScope.launch {
+                            val recentCutoff = System.currentTimeMillis() - 10 * 60_000L
+                            val scanIntervals = listOf(0L, 300L, 900L, 2000L, 4500L)
+                            for (waitMs in scanIntervals) {
+                                if (waitMs > 0L) kotlinx.coroutines.delay(waitMs)
+                                try {
+                                    val archived = app.mediaRepository.scanAndArchiveFolders(
+                                        targetMediaType = scanTargetType,
+                                        urgentRecentOnlyMillis = recentCutoff
+                                    )
+                                    if (archived > 0) {
+                                        AppLog.i(TAG, "Urgent pass (wait=${waitMs}ms, type=$scanTargetType) archived $archived incoming media files")
+                                        break
+                                    }
+                                } catch (_: Exception) {}
+                            }
                         }
+                        com.wamemory.app.worker.MediaArchiveWorker.enqueueMediaNotificationScan(app, delaySeconds = 1L)
                     }
-                    com.wamemory.app.worker.MediaArchiveWorker.enqueueMediaNotificationScan(app, delaySeconds = 1L)
                 } else if (hasMedia) {
                     AppLog.d(TAG, "Media notification detected, but no folders connected and auto-scan disabled; skipping auto-scan")
                 }

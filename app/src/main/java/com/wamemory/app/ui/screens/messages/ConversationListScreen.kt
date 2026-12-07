@@ -490,6 +490,15 @@ fun ConversationListScreen(
                 )
 
                 ChatPlatformFilterChip(
+                    label = "View Once",
+                    count = filterCounts.viewOnceChatsCount,
+                    selected = selectedFilter == "VIEW_ONCE",
+                    accentColor = Color(0xFFF59E0B),
+                    leadingDotColor = Color(0xFFF59E0B),
+                    onClick = { viewModel.setChatFilterMode("VIEW_ONCE") }
+                )
+
+                ChatPlatformFilterChip(
                     label = "WhatsApp",
                     count = filterCounts.waCount,
                     selected = selectedFilter == "WHATSAPP",

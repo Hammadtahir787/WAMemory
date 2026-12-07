@@ -82,6 +82,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.graphics.Color
 import com.wamemory.app.data.local.entity.MediaFileEntity
 import com.wamemory.app.ui.theme.WhatsAppGreen
+import com.wamemory.app.util.NotificationMediaExtractor
 import kotlinx.coroutines.launch
 
 @Composable
@@ -540,10 +541,15 @@ fun ImageViewerScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                val isViewOnceFile = NotificationMediaExtractor.isViewOnceArchivePath(currentMedia.privateStoragePath)
                 Text(
-                    text = "Storage: ${if (currentMedia.isArchivedToPrivate) "App Private Storage (Preserved)" else "Original Media Folder"}",
+                    text = when {
+                        isViewOnceFile -> "Storage: View Once Photo (App Private, Preserved)"
+                        currentMedia.isArchivedToPrivate -> "Storage: App Private Storage (Preserved)"
+                        else -> "Storage: Original Media Folder"
+                    },
                     fontSize = 11.sp,
-                    color = if (currentMedia.isArchivedToPrivate) TealAccent else TextSecondary
+                    color = if (isViewOnceFile || currentMedia.isArchivedToPrivate) TealAccent else TextSecondary
                 )
                 Text(
                     text = "Format: ${currentMedia.mimeType.ifBlank { "image/jpeg" }}",

@@ -951,6 +951,26 @@ class NotificationParserTest {
 
         assertTrue(videoMsg.isViewOnce)
         assertEquals(NotificationMessageEntity.MEDIA_HINT_VIDEO, videoMsg.mediaTypeHint)
+
+        // Normal photos/videos ("📷 Photo", "Photo", "🎥 Video") must NOT be misclassified as View Once
+        val normalPhoto = NotificationParser.parseRawData(
+            rawPhoto.copy(
+                notificationId = 57,
+                text = "📷 Photo",
+                messagingStyleMessages = listOf(ParsedMessagingMessage("Zara", "📷 Photo", 1700004010000L))
+            )
+        ).single()
+        val normalVideo = NotificationParser.parseRawData(
+            rawPhoto.copy(
+                notificationId = 58,
+                text = "🎥 Video",
+                messagingStyleMessages = listOf(ParsedMessagingMessage("Zara", "🎥 Video", 1700004015000L))
+            )
+        ).single()
+        assertFalse(normalPhoto.isViewOnce)
+        assertEquals(NotificationMessageEntity.MEDIA_HINT_PHOTO, normalPhoto.mediaTypeHint)
+        assertFalse(normalVideo.isViewOnce)
+        assertEquals(NotificationMessageEntity.MEDIA_HINT_VIDEO, normalVideo.mediaTypeHint)
     }
 
     @Test
@@ -1623,5 +1643,208 @@ class NotificationParserTest {
         assertEquals("bilal_r", parsed.senderName)
         assertEquals("Sent you a reel", parsed.messageText)
         assertFalse(parsed.isGroup)
+    }
+
+    @Test
+    fun isExplicitViewOnceMarker_matchesAllSupportedMarkersAndRejectsNormalMedia() {
+        val positiveMarkers = listOf(
+            "①",
+            "\u2460",
+            "① Photo",
+            "1️⃣",
+            "1️⃣ Photo",
+            "View once",
+            "view-once",
+            "Disappearing photo",
+            "Disappearing video",
+            "Opened a photo",
+            "Opened a video",
+            "Sent a view once",
+            "Photo (view once)",
+            "Video (view once)"
+        )
+        for (marker in positiveMarkers) {
+            assertTrue("Expected View Once match for '$marker'", NotificationParser.isExplicitViewOnceMarker(marker))
+        }
+
+        val negativeTexts = listOf(
+            "📷 Photo",
+            "Photo",
+            "🎥 Video",
+            "1 photo",
+            "Hey, look at this",
+            "",
+            "   "
+        )
+        for (nonMarker in negativeTexts) {
+            assertFalse("Expected non-View-Once for '$nonMarker'", NotificationParser.isExplicitViewOnceMarker(nonMarker))
+        }
+    }
+
+    @Test
+    fun parseRawData_singleMessageWithViewOnceInExtras_propagatesIsViewOnce() {
+        val singleMessagingStyle = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|801|null|1000",
+            notificationId = 801,
+            notificationTag = null,
+            postTime = 1700010000000L,
+            title = "Zara",
+            text = "Photo",
+            subText = "①",
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Zara",
+            isGroupSummary = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Zara", "Photo", 1700010000000L)
+            ),
+            hasImageAttachment = true,
+            attachmentMimeType = "image/jpeg"
+        )
+        val singleEntity = NotificationParser.parseRawData(singleMessagingStyle).single()
+        assertTrue(singleEntity.isViewOnce)
+        assertEquals(NotificationMessageEntity.MEDIA_HINT_PHOTO, singleEntity.mediaTypeHint)
+
+        val viaBigText = singleMessagingStyle.copy(
+            notificationId = 802,
+            subText = null,
+            bigText = "Photo (view once)"
+        )
+        assertTrue(NotificationParser.parseRawData(viaBigText).single().isViewOnce)
+
+        val viaSummary = singleMessagingStyle.copy(
+            notificationId = 803,
+            subText = null,
+            summaryText = "Sent a view once"
+        )
+        assertTrue(NotificationParser.parseRawData(viaSummary).single().isViewOnce)
+
+        val viaInfoText = singleMessagingStyle.copy(
+            notificationId = 804,
+            subText = null,
+            infoText = "Disappearing photo"
+        )
+        assertTrue(NotificationParser.parseRawData(viaInfoText).single().isViewOnce)
+
+        val standardSingle = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP_BUSINESS,
+            notificationKey = "0|com.whatsapp.w4b|805|null|1000",
+            notificationId = 805,
+            notificationTag = null,
+            postTime = 1700010005000L,
+            title = "Zara",
+            text = "Photo",
+            subText = "1️⃣",
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Zara",
+            isGroupSummary = false
+        )
+        assertTrue(NotificationParser.parseRawData(standardSingle).single().isViewOnce)
+    }
+
+    @Test
+    fun parseRawData_deletedNoticeWithViewOnceExtras_doesNotPropagateIsViewOnce() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|806|null|1000",
+            notificationId = 806,
+            notificationTag = null,
+            postTime = 1700010010000L,
+            title = "Zara",
+            text = "This message was deleted",
+            subText = "①",
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Zara",
+            isGroupSummary = false
+        )
+        val entity = NotificationParser.parseRawData(raw).single()
+        assertEquals(NotificationMessageEntity.STATUS_DELETED_NOTICE, entity.status)
+        assertFalse(entity.isViewOnce)
+    }
+
+    @Test
+    fun parseRawData_multiMessageBatch_propagatesViewOnceOnlyToLatestMediaPlaceholderOrAttachment() {
+        val batchWithLatestMedia = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|807|null|1000",
+            notificationId = 807,
+            notificationTag = null,
+            postTime = 1700010020000L,
+            title = "Zara",
+            text = "① Photo",
+            subText = "①",
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Zara",
+            isGroupSummary = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Zara", "Hey there", 1700010015000L),
+                ParsedMessagingMessage("Zara", "📷 Photo", 1700010020000L)
+            )
+        )
+        val mediaBatchResults = NotificationParser.parseRawData(batchWithLatestMedia)
+        assertEquals(2, mediaBatchResults.size)
+        assertFalse("Earlier plain text must not be marked View Once", mediaBatchResults[0].isViewOnce)
+        assertTrue("Latest media placeholder must inherit View Once", mediaBatchResults[1].isViewOnce)
+
+        val batchWithLatestPlainText = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|808|null|1000",
+            notificationId = 808,
+            notificationTag = null,
+            postTime = 1700010030000L,
+            title = "Zara",
+            text = "See you at 5pm",
+            subText = "①",
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Zara",
+            isGroupSummary = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Zara", "Photo", 1700010025000L),
+                ParsedMessagingMessage("Zara", "See you at 5pm", 1700010030000L)
+            ),
+            hasImageAttachment = false
+        )
+        val plainTextBatchResults = NotificationParser.parseRawData(batchWithLatestPlainText)
+        assertEquals(2, plainTextBatchResults.size)
+        assertFalse(plainTextBatchResults[0].isViewOnce)
+        assertFalse("Latest plain text without attachment must NOT be misclassified as View Once", plainTextBatchResults[1].isViewOnce)
+
+        val batchWithImageAttachment = batchWithLatestPlainText.copy(
+            notificationId = 809,
+            hasImageAttachment = true,
+            attachmentMimeType = "image/jpeg"
+        )
+        val attachedResults = NotificationParser.parseRawData(batchWithImageAttachment)
+        assertEquals(2, attachedResults.size)
+        assertFalse(attachedResults[0].isViewOnce)
+        assertTrue("Latest entity with hasImageAttachment=true should inherit View Once", attachedResults[1].isViewOnce)
+
+        val textLinesBatch = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|810|null|1000",
+            notificationId = 810,
+            notificationTag = null,
+            postTime = 1700010040000L,
+            title = "Zara",
+            text = "2 new messages",
+            subText = null,
+            summaryText = "View once",
+            bigText = null,
+            conversationTitle = "Zara",
+            isGroupSummary = false,
+            textLines = listOf(
+                "Zara: Hello",
+                "Zara: Sent a photo"
+            )
+        )
+        val textLinesResults = NotificationParser.parseRawData(textLinesBatch)
+        assertEquals(2, textLinesResults.size)
+        assertFalse(textLinesResults[0].isViewOnce)
+        assertTrue(textLinesResults[1].isViewOnce)
     }
 }

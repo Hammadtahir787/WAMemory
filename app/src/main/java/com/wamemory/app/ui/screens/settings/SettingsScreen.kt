@@ -1,6 +1,10 @@
 package com.wamemory.app.ui.screens.settings
 
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,6 +33,7 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Security
@@ -45,6 +50,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wamemory.app.data.security.BiometricAuthManager
 import com.wamemory.app.ui.components.formatBytes
+import com.wamemory.app.util.VoiceNotePermissionHelper
 import com.wamemory.app.ui.theme.AiBlue
 import com.wamemory.app.ui.theme.AiTeal
 import com.wamemory.app.ui.theme.CharcoalDarkest
@@ -94,8 +101,105 @@ fun SettingsScreen(
     val aiEmbeddingStats by viewModel.aiEmbeddingStats.collectAsState()
     val smartVaultStats by viewModel.smartVaultStats.collectAsState()
     val vaultBreakdown by viewModel.vaultStorageBreakdown.collectAsState()
+    val voiceNoteAccessStatus by viewModel.voiceNoteAccessStatus.collectAsState()
     var showAutoArchiveConfirmDialog by remember { mutableStateOf(false) }
     var showAutoCleanupConfirmDialog by remember { mutableStateOf(false) }
+    var showVoiceNoteAccessDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshVoiceNoteAccessStatus()
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.refreshVoiceNoteAccessStatus()
+        Toast.makeText(
+            context,
+            if (granted) "Audio permission granted" else "Audio permission denied",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    val allFilesAccessLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.refreshVoiceNoteAccessStatus()
+    }
+
+    val voiceNotesFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: SecurityException) {}
+            viewModel.addVoiceNotesFolderAndScan(uri) { archived ->
+                Toast.makeText(
+                    context,
+                    "Voice Notes folder linked ($archived audio files indexed)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    if (showVoiceNoteAccessDialog) {
+        AlertDialog(
+            onDismissRequest = { showVoiceNoteAccessDialog = false },
+            containerColor = CharcoalSurface,
+            title = {
+                Text("Voice Note Storage Access", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+            },
+            text = {
+                Text(
+                    text = "Current status: ${voiceNoteAccessStatus.summaryLabel}\n\n" +
+                        "• All Files Access: ${if (voiceNoteAccessStatus.hasAllFilesAccess) "Granted" else "Not granted"}\n" +
+                        "• Audio Media Permission: ${if (voiceNoteAccessStatus.hasMediaAudioPermission) "Granted" else "Not granted"}\n" +
+                        "• SAF Voice Notes Folder: ${if (voiceNoteAccessStatus.hasSafFolderAccess) "Connected" else "Not connected"}\n\n" +
+                        "Grant All Files Access or connect Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Voice Notes so voice notes copy to private storage on arrival.",
+                    fontSize = 13.sp,
+                    color = TextSecondary,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        allFilesAccessLauncher.launch(VoiceNotePermissionHelper.createAllFilesAccessIntent(context))
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = WhatsAppGreen)
+                ) {
+                    Text("All Files Access", color = androidx.compose.ui.graphics.Color.Black, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            audioPermissionLauncher.launch(VoiceNotePermissionHelper.getRequiredAudioPermission())
+                        }
+                    ) {
+                        Text("Audio Perm", color = TealAccent)
+                    }
+                    TextButton(
+                        onClick = {
+                            voiceNotesFolderPicker.launch(VoiceNotePermissionHelper.buildWhatsAppVoiceNotesInitialUri())
+                        }
+                    ) {
+                        Text("SAF Folder", color = TealAccent)
+                    }
+                    TextButton(onClick = { showVoiceNoteAccessDialog = false }) {
+                        Text("Close", color = TextSecondary)
+                    }
+                }
+            },
+            shape = RoundedCornerShape(14.dp)
+        )
+    }
 
     if (showAutoCleanupConfirmDialog) {
         val retLabel = when (settings.retentionDays) {
@@ -433,6 +537,18 @@ fun SettingsScreen(
                         title = "Storage Breakdown & Auto-Retention",
                         subtitle = "Prune old records & manage disk usage",
                         onClick = onNavigateToStorage
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    SettingsNavigationRow(
+                        icon = Icons.Default.Mic,
+                        title = "Voice Note Storage Access",
+                        subtitle = voiceNoteAccessStatus.summaryLabel,
+                        onClick = {
+                            viewModel.refreshVoiceNoteAccessStatus()
+                            showVoiceNoteAccessDialog = true
+                        }
                     )
                 }
             }

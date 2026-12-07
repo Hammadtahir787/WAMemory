@@ -32,7 +32,7 @@ import com.wamemory.app.data.local.entity.NotificationMessageFtsEntity
         MessageEmbeddingEntity::class,
         ExtractedEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class WAMemoryDatabase : RoomDatabase() {
@@ -58,7 +58,7 @@ abstract class WAMemoryDatabase : RoomDatabase() {
                     DATABASE_NAME
                 )
                     .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
                     .fallbackToDestructiveMigrationOnDowngrade()
                     .build()
                 INSTANCE = instance
@@ -720,6 +720,31 @@ abstract class WAMemoryDatabase : RoomDatabase() {
                 }
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_files_isProtected` ON `media_files` (`isProtected`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_files_isProtected_protectedAt` ON `media_files` (`isProtected`, `protectedAt`)")
+            }
+        }
+
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            private fun hasColumn(db: SupportSQLiteDatabase, table: String, column: String): Boolean {
+                val cursor = db.query("PRAGMA table_info(`$table`)")
+                return try {
+                    val nameIdx = cursor.getColumnIndex("name")
+                    while (cursor.moveToNext()) {
+                        if (nameIdx >= 0 && cursor.getString(nameIdx) == column) return true
+                    }
+                    false
+                } finally {
+                    cursor.close()
+                }
+            }
+
+            override fun migrate(db: SupportSQLiteDatabase) {
+                if (!hasColumn(db, "notification_messages", "isViewOnce")) {
+                    db.execSQL("ALTER TABLE notification_messages ADD COLUMN isViewOnce INTEGER NOT NULL DEFAULT 0")
+                }
+                if (!hasColumn(db, "notification_messages", "viewOnceLocalPath")) {
+                    db.execSQL("ALTER TABLE notification_messages ADD COLUMN viewOnceLocalPath TEXT DEFAULT NULL")
+                }
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_notification_messages_isViewOnce` ON `notification_messages` (`isViewOnce`)")
             }
         }
     }
