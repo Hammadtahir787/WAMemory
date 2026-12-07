@@ -87,6 +87,10 @@ import com.wamemory.app.ui.screens.settings.SettingsScreen
 import com.wamemory.app.ui.screens.settings.SettingsViewModel
 import com.wamemory.app.ui.screens.settings.StorageManagementScreen
 import com.wamemory.app.ui.screens.troubleshooting.TroubleshootingScreen
+import com.wamemory.app.ui.screens.vault.KeepForeverVaultScreen
+import com.wamemory.app.ui.screens.vault.KeepForeverVaultViewModel
+import com.wamemory.app.ui.screens.vault.SmartVaultScreen
+import com.wamemory.app.ui.screens.vault.SmartVaultViewModel
 import com.wamemory.app.ui.screens.vault.VaultScreen
 import com.wamemory.app.ui.screens.vault.VaultViewModel
 import com.wamemory.app.ui.theme.CharcoalBorder
@@ -125,58 +129,27 @@ private val NavTransitionScope.toRoute: String? get() = targetState.destination.
 private val NavTransitionScope.isTabSwitch: Boolean
     get() = fromRoute in TAB_ROUTES && toRoute in TAB_ROUTES
 
-private fun NavTransitionScope.appEnter(): EnterTransition = when {
-    toRoute in MEDIA_ROUTES ->
-        scaleIn(initialScale = 0.95f, animationSpec = tween(200, easing = EmphasizedDecelerate)) +
-            fadeIn(animationSpec = tween(180))
-    isTabSwitch ->
-        fadeIn(animationSpec = tween(180, easing = LinearOutSlowInEasing))
-    else -> slideInHorizontally(
-        initialOffsetX = { fullWidth -> fullWidth },
-        animationSpec = tween(PUSH_DURATION, easing = EmphasizedDecelerate)
-    )
-}
+private fun NavTransitionScope.appEnter(): EnterTransition =
+    fadeIn(animationSpec = tween(75))
 
-private fun NavTransitionScope.appExit(): ExitTransition = when {
-    toRoute in MEDIA_ROUTES -> fadeOut(animationSpec = tween(180))
-    isTabSwitch -> fadeOut(animationSpec = tween(120))
-    else -> slideOutHorizontally(
-        targetOffsetX = { fullWidth -> -fullWidth / 4 },
-        animationSpec = tween(PUSH_DURATION, easing = EmphasizedDecelerate)
-    ) + fadeOut(targetAlpha = 0.4f, animationSpec = tween(PUSH_DURATION))
-}
+private fun NavTransitionScope.appExit(): ExitTransition =
+    fadeOut(animationSpec = tween(55))
 
-private fun NavTransitionScope.appPopEnter(): EnterTransition = when {
-    fromRoute in MEDIA_ROUTES -> fadeIn(animationSpec = tween(160))
-    isTabSwitch -> fadeIn(animationSpec = tween(180, easing = LinearOutSlowInEasing))
-    else -> slideInHorizontally(
-        initialOffsetX = { fullWidth -> -fullWidth / 4 },
-        animationSpec = tween(POP_DURATION, easing = FastOutSlowInEasing)
-    ) + fadeIn(initialAlpha = 0.4f, animationSpec = tween(POP_DURATION))
-}
+private fun NavTransitionScope.appPopEnter(): EnterTransition =
+    fadeIn(animationSpec = tween(75))
 
-private fun NavTransitionScope.appPopExit(): ExitTransition = when {
-    fromRoute in MEDIA_ROUTES ->
-        scaleOut(targetScale = 0.95f, animationSpec = tween(180)) + fadeOut(animationSpec = tween(160))
-    isTabSwitch -> fadeOut(animationSpec = tween(120))
-    else -> slideOutHorizontally(
-        targetOffsetX = { fullWidth -> fullWidth },
-        animationSpec = tween(POP_DURATION, easing = FastOutSlowInEasing)
-    )
-}
+private fun NavTransitionScope.appPopExit(): ExitTransition =
+    fadeOut(animationSpec = tween(55))
 
 @Composable
 fun AppNavHost(
     navController: NavHostController,
     startDestination: String,
     modifier: Modifier = Modifier,
-    dashboardViewModel: DashboardViewModel = viewModel(),
     messagesViewModel: MessagesViewModel = viewModel(),
     mediaViewModel: MediaViewModel = viewModel(),
     searchViewModel: SearchViewModel = viewModel(),
-    settingsViewModel: SettingsViewModel = viewModel(),
-    vaultViewModel: VaultViewModel = viewModel(),
-    bookmarksViewModel: BookmarksViewModel = viewModel()
+    settingsViewModel: SettingsViewModel = viewModel()
 ) {
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
@@ -241,23 +214,24 @@ fun AppNavHost(
                 }
 
                 composable(Screen.Dashboard.route) {
+                    val dashboardViewModel: DashboardViewModel = viewModel()
                     Box(Modifier.padding(bottom = tabBottomPadding)) {
                         DashboardScreen(
                             viewModel = dashboardViewModel,
                             onNavigateToConversations = {
-                                coroutineScope.launch { pagerState.animateScrollToPage(0) }
+                                coroutineScope.launch { pagerState.scrollToPage(0) }
                                 navController.navigate(Screen.Conversations.route)
                             },
                             onNavigateToConversation = { title, pkg -> navController.navigate(Screen.ConversationDetail.createRoute(title, pkg)) },
                             onNavigateToVault = { navController.navigate(Screen.Vault.route) },
                             onNavigateToMedia = {
-                                coroutineScope.launch { pagerState.animateScrollToPage(1) }
+                                coroutineScope.launch { pagerState.scrollToPage(1) }
                                 navController.navigate(Screen.Conversations.route)
                             },
                             onNavigateToStorage = { navController.navigate(Screen.StorageManagement.route) },
                             onNavigateToTroubleshooting = { navController.navigate(Screen.Troubleshooting.route) },
                             onNavigateToSettings = {
-                                coroutineScope.launch { pagerState.animateScrollToPage(3) }
+                                coroutineScope.launch { pagerState.scrollToPage(3) }
                                 navController.navigate(Screen.Conversations.route)
                             }
                         )
@@ -268,7 +242,7 @@ fun AppNavHost(
                 composable(Screen.Conversations.route) {
                     BackHandler(enabled = pagerState.currentPage != 0) {
                         coroutineScope.launch {
-                            pagerState.animateScrollToPage(0)
+                            pagerState.scrollToPage(0)
                         }
                     }
 
@@ -281,14 +255,20 @@ fun AppNavHost(
                             when (page) {
                                 0 -> ConversationListScreen(
                                     viewModel = messagesViewModel,
-                                    onNavigateToConversation = { title, pkg ->
-                                        navController.navigate(Screen.ConversationDetail.createRoute(title, pkg))
+                                    onNavigateToConversation = { title, pkg, convId ->
+                                        navController.navigate(Screen.ConversationDetail.createRoute(title, pkg, conversationId = convId))
                                     },
                                     onNavigateToSearch = {
-                                        coroutineScope.launch { pagerState.animateScrollToPage(2) }
+                                        coroutineScope.launch { pagerState.scrollToPage(2) }
                                     },
                                     onNavigateToBookmarks = {
                                         navController.navigate(Screen.Bookmarks.route)
+                                    },
+                                    onNavigateToSmartVault = {
+                                        navController.navigate(Screen.SmartVault.route)
+                                    },
+                                    onNavigateToKeepForeverVault = {
+                                        navController.navigate(Screen.KeepForeverVault.route)
                                     }
                                 )
                                 1 -> MediaGalleryScreen(
@@ -304,10 +284,10 @@ fun AppNavHost(
                                     viewModel = searchViewModel,
                                     messagesViewModel = messagesViewModel,
                                     onNavigateBack = {
-                                        coroutineScope.launch { pagerState.animateScrollToPage(0) }
+                                        coroutineScope.launch { pagerState.scrollToPage(0) }
                                     },
-                                    onNavigateToConversation = { title, pkg, msgId ->
-                                        navController.navigate(Screen.ConversationDetail.createRoute(title, pkg, msgId))
+                                    onNavigateToConversation = { title, pkg, msgId, convId ->
+                                        navController.navigate(Screen.ConversationDetail.createRoute(title, pkg, msgId, convId))
                                     }
                                 )
                                 3 -> SettingsScreen(
@@ -315,7 +295,9 @@ fun AppNavHost(
                                     onNavigateToStorage = { navController.navigate(Screen.StorageManagement.route) },
                                     onNavigateToBackup = { navController.navigate(Screen.BackupRestore.route) },
                                     onNavigateToTroubleshooting = { navController.navigate(Screen.Troubleshooting.route) },
-                                    onNavigateToVault = { navController.navigate(Screen.Vault.route) }
+                                    onNavigateToVault = { navController.navigate(Screen.Vault.route) },
+                                    onNavigateToSmartVault = { navController.navigate(Screen.SmartVault.route) },
+                                    onNavigateToKeepForeverVault = { navController.navigate(Screen.KeepForeverVault.route) }
                                 )
                             }
                         }
@@ -323,6 +305,7 @@ fun AppNavHost(
                 }
 
                 composable(Screen.Bookmarks.route) {
+                    val bookmarksViewModel: BookmarksViewModel = viewModel()
                     BookmarksScreen(
                         viewModel = bookmarksViewModel,
                         onNavigateBack = { navController.popBackStack() },
@@ -345,6 +328,11 @@ fun AppNavHost(
                             type = NavType.StringType
                             nullable = true
                             defaultValue = null
+                        },
+                        navArgument("conversationId") {
+                            type = NavType.StringType
+                            nullable = true
+                            defaultValue = null
                         }
                     )
                 ) { backStackEntry ->
@@ -354,9 +342,12 @@ fun AppNavHost(
                     val decodedPkg = Screen.ConversationDetail.decodePackageName(rawPkg)
                     val rawMsgId = backStackEntry.arguments?.getString("messageId")
                     val targetMessageId = Screen.ConversationDetail.decodeMessageId(rawMsgId)
+                    val rawConvId = backStackEntry.arguments?.getString("conversationId")
+                    val decodedConvId = Screen.ConversationDetail.decodeConversationId(rawConvId)
                     ConversationDetailScreen(
                         conversationTitle = decodedTitle,
                         packageName = decodedPkg,
+                        conversationId = decodedConvId,
                         targetMessageId = targetMessageId,
                         viewModel = messagesViewModel,
                         onNavigateBack = { navController.popBackStack() },
@@ -370,6 +361,7 @@ fun AppNavHost(
                 }
 
                 composable(Screen.Vault.route) {
+                    val vaultViewModel: VaultViewModel = viewModel()
                     Box(Modifier.padding(bottom = tabBottomPadding)) {
                         VaultScreen(
                             viewModel = vaultViewModel,
@@ -474,6 +466,37 @@ fun AppNavHost(
                         onNavigateBack = { navController.popBackStack() }
                     )
                 }
+
+                composable(Screen.SmartVault.route) {
+                    val smartVaultViewModel: SmartVaultViewModel = viewModel()
+                    SmartVaultScreen(
+                        viewModel = smartVaultViewModel,
+                        onNavigateBack = { navController.popBackStack() },
+                        onNavigateToConversation = { title, pkg, msgId, convId ->
+                            navController.navigate(Screen.ConversationDetail.createRoute(title, pkg, msgId, convId))
+                        },
+                        onNavigateToImageViewer = { mediaId ->
+                            navController.navigate(Screen.ImageViewer.createRoute(mediaId))
+                        }
+                    )
+                }
+
+                composable(Screen.KeepForeverVault.route) {
+                    val keepForeverViewModel: KeepForeverVaultViewModel = viewModel()
+                    KeepForeverVaultScreen(
+                        viewModel = keepForeverViewModel,
+                        onNavigateBack = { navController.popBackStack() },
+                        onNavigateToConversation = { title, pkg, msgId, convId ->
+                            navController.navigate(Screen.ConversationDetail.createRoute(title, pkg, msgId, convId))
+                        },
+                        onNavigateToImageViewer = { mediaId ->
+                            navController.navigate(Screen.ImageViewer.createRoute(mediaId))
+                        },
+                        onNavigateToVideoPlayer = { mediaId ->
+                            navController.navigate(Screen.VideoPlayer.createRoute(mediaId))
+                        }
+                    )
+                }
             }
 
             // Bottom bar as an animated overlay: slides away smoothly instead of popping out
@@ -506,21 +529,12 @@ fun AppNavHost(
                     ) {
                         bottomNavItems.forEachIndexed { index, item ->
                             val isSelected = currentRoute == Screen.Conversations.route && pagerState.currentPage == index
-                            val iconScale by animateFloatAsState(
-                                targetValue = if (isSelected) 1.05f else 1f,
-                                label = "bottom navigation icon scale"
-                            )
                             NavigationBarItem(
                                 icon = {
                                     Icon(
                                         imageVector = item.icon,
                                         contentDescription = item.title,
-                                        modifier = Modifier
-                                            .size(22.dp)
-                                            .graphicsLayer {
-                                                scaleX = iconScale
-                                                scaleY = iconScale
-                                            }
+                                        modifier = Modifier.size(22.dp)
                                     )
                                 },
                                 label = {
@@ -539,7 +553,7 @@ fun AppNavHost(
                                         }
                                     }
                                     coroutineScope.launch {
-                                        pagerState.animateScrollToPage(index)
+                                        pagerState.scrollToPage(index)
                                     }
                                 },
                                 colors = NavigationBarItemDefaults.colors(

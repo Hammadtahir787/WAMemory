@@ -52,9 +52,7 @@ import com.wamemory.app.ui.theme.TealAccent
 import com.wamemory.app.ui.theme.TextMuted
 import com.wamemory.app.ui.theme.TextPrimary
 import com.wamemory.app.ui.theme.TextSecondary
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import com.wamemory.app.util.DateFormatters
 
 @Composable
 fun BackupRestoreScreen(
@@ -95,7 +93,7 @@ fun BackupRestoreScreen(
 
     val lastBackupFormatted = remember(settings.lastBackupTimestamp) {
         if (settings.lastBackupTimestamp > 0) {
-            SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.getDefault()).format(Date(settings.lastBackupTimestamp))
+            DateFormatters.formatFullDateTime(settings.lastBackupTimestamp)
         } else "Never"
     }
 

@@ -15,10 +15,24 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import com.wamemory.app.util.AppLog
+import java.util.concurrent.ConcurrentHashMap
 
 class WhatsAppNotificationListenerService : NotificationListenerService() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private data class ActiveCallSession(
+        val packageName: String,
+        val conversationId: String,
+        val callTypeLabel: String,
+        val isOutgoing: Boolean,
+        val wasAnswered: Boolean,
+        val answeredAtMillis: Long,
+        val startedAtMillis: Long,
+        val rowId: Long
+    )
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val activeCallSessions = ConcurrentHashMap<String, ActiveCallSession>()
 
     override fun onCreate() {
         super.onCreate()
@@ -30,6 +44,19 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
         _isConnected.value = true
         android.util.Log.i("WAM_DIAG", "onListenerConnected: NotificationListenerService is BOUND and CONNECTED by Android system")
         AppLog.i(TAG, "DIAGNOSTIC: Notification listener connected successfully")
+        // Recover any notifications already sitting in the tray across OEM listener restarts
+        try {
+            val existing = activeNotifications
+            if (!existing.isNullOrEmpty()) {
+                for (sbn in existing) {
+                    if (sbn != null && NotificationParser.isSupportedPackage(sbn.packageName)) {
+                        handlePostedNotification(sbn)
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            AppLog.w(TAG, "Could not sync active notifications on connect: ${t.message}")
+        }
     }
 
     override fun onListenerDisconnected() {
@@ -60,6 +87,10 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
             android.util.Log.w("WAM_DIAG", "onNotificationPosted ARRIVED with NULL sbn")
             return
         }
+        handlePostedNotification(sbn)
+    }
+
+    private fun handlePostedNotification(sbn: StatusBarNotification) {
 
         val pkg = sbn.packageName ?: "unknown"
         val key = sbn.key ?: "null"
@@ -113,7 +144,36 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
 
         serviceScope.launch {
             try {
-                val parsedEntities = NotificationParser.parseStatusBarNotification(sbn)
+                if (app.settingsRepository.settings.value.isCallLogCaptureEnabled) {
+                    val callResults = NotificationParser.parseCallStatusBarNotification(sbn)
+                    if (callResults.isNotEmpty()) {
+                        handleParsedCallNotifications(sbn, callResults)
+                        return@launch
+                    }
+                }
+
+                val knownIgSelfHandles = if (pkg == NotificationMessageEntity.PKG_INSTAGRAM) {
+                    val extras = sbn.notification?.extras
+                    val sub = extras?.getCharSequence(android.app.Notification.EXTRA_SUB_TEXT)?.toString()
+                    val selfDisp = extras?.getCharSequence("android.selfDisplayName")?.toString()
+                    val rawTitle = extras?.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString()
+                    val prefixHandle = rawTitle?.let {
+                        Regex("^\\((_[a-zA-Z0-9._]{1,29}|[a-zA-Z0-9._]*[._][a-zA-Z0-9._]{2,29})\\)\\s+")
+                            .find(it)?.groupValues?.getOrNull(1)
+                    }
+                    val messagingUser = try {
+                        sbn.notification?.let {
+                            androidx.core.app.NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(it)?.user?.name?.toString()
+                        }
+                    } catch (_: Exception) { null }
+                    val discovered = listOfNotNull(sub, selfDisp, prefixHandle, messagingUser)
+                    if (discovered.isNotEmpty()) {
+                        app.settingsRepository.recordInstagramHandles(discovered)
+                    }
+                    app.settingsRepository.getKnownInstagramHandles()
+                } else emptySet()
+
+                val parsedEntities = NotificationParser.parseStatusBarNotification(sbn, extraSelfNames = knownIgSelfHandles)
                 AppLog.i(TAG, "DIAGNOSTIC: Parser extracted ${parsedEntities.size} entities for pkg=$pkg")
 
                 // Resolve any generic titles ("WhatsApp Chat", "WhatsApp", etc.) before avatar extraction and saving
@@ -122,15 +182,21 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
                 }
 
                 // Extract and save contact profile picture (DP / PFP) for the resolved conversation and sender
-                val convForAvatar = resolvedEntities.firstOrNull()?.conversationTitle
-                val senderForAvatar = resolvedEntities.firstOrNull()?.senderName
-                if (!convForAvatar.isNullOrBlank() && !NotificationMessageEntity.isGenericConversationTitle(convForAvatar)) {
+                val primaryEntity = resolvedEntities.firstOrNull()
+                val convForAvatar = primaryEntity?.conversationTitle
+                val senderForAvatar = primaryEntity?.senderName
+                val isGroupForAvatar = primaryEntity?.isGroup == true
+                if (!convForAvatar.isNullOrBlank() &&
+                    !NotificationMessageEntity.isGenericConversationTitle(convForAvatar) &&
+                    !NotificationParser.isSelfName(convForAvatar, extraSelfNames = knownIgSelfHandles)
+                ) {
                     com.wamemory.app.util.AvatarHelper.extractAndSaveAvatar(
                         context = applicationContext,
                         sbn = sbn,
                         conversationTitle = convForAvatar,
                         packageName = pkg,
-                        targetSender = senderForAvatar
+                        targetSender = senderForAvatar,
+                        isGroup = isGroupForAvatar
                     )
                 }
 
@@ -166,24 +232,31 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
                 val targetEntity = if (targetMediaIndex != -1) resolvedEntities.getOrNull(targetMediaIndex) else resolvedEntities.lastOrNull()
                 val targetFingerprint = targetEntity?.fingerprint ?: sbn.key ?: ""
                 val targetTimestamp = targetEntity?.timestamp ?: sbn.postTime
+                val isMediaOrViewOnce = targetMediaIndex != -1 || targetEntity?.isViewOnce == true
 
-                // Extract media thumbnail/preview from notification payload once per SBN using target entity's identity
-                val extracted = com.wamemory.app.util.NotificationMediaExtractor
-                    .extractAndSaveThumbnail(
-                        context = applicationContext,
-                        sbn = sbn,
-                        entityFingerprint = targetFingerprint,
-                        messageTimestamp = targetTimestamp,
-                        postTimeMillis = sbn.postTime
-                    )
-
-                val validThumb = extracted.thumbnailPath?.takeIf {
-                    !com.wamemory.app.util.NotificationMediaExtractor.isAvatarOrDpPath(it)
-                }
-
-                // If a thumbnail was successfully extracted, ensure targetMediaIndex points to the latest incoming message
-                if (validThumb != null && targetMediaIndex == -1 && resolvedEntities.isNotEmpty()) {
-                    targetMediaIndex = resolvedEntities.lastIndex
+                val perIndexThumb = HashMap<Int, String>(resolvedEntities.size)
+                var latestMediaEntityIndex = targetMediaIndex
+                resolvedEntities.forEachIndexed { idx, entity ->
+                    if (entity.mediaTypeHint in eligibleMediaHints || idx == targetMediaIndex) {
+                        val isLatest = idx == targetMediaIndex || idx == resolvedEntities.lastIndex
+                        val perMsgExtracted = com.wamemory.app.util.NotificationMediaExtractor
+                            .extractAndSaveThumbnail(
+                                context = applicationContext,
+                                sbn = sbn,
+                                entityFingerprint = entity.fingerprint,
+                                messageTimestamp = entity.timestamp.takeIf { it > 0L } ?: sbn.postTime,
+                                postTimeMillis = sbn.postTime,
+                                conversationTitle = entity.conversationTitle.ifBlank { convForAvatar },
+                                isMediaOrViewOnce = isLatest && isMediaOrViewOnce
+                            )
+                        val validPerThumb = perMsgExtracted.thumbnailPath?.takeIf {
+                            !com.wamemory.app.util.NotificationMediaExtractor.isAvatarOrDpPath(it)
+                        }
+                        if (validPerThumb != null) {
+                            perIndexThumb[idx] = validPerThumb
+                            if (latestMediaEntityIndex == -1) latestMediaEntityIndex = idx
+                        }
+                    }
                 }
 
                 val entitiesWithThumbs = resolvedEntities.mapIndexed { index, entity ->
@@ -194,15 +267,15 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
                         "DIAGNOSTIC: Parsed entity pkg=${entity.packageName}, isGroup=${entity.isGroup}, status=${entity.status}, mediaHint=${entity.mediaTypeHint}, fp=$safeFp, textLen=${entity.messageText.length}, hasSender=${entity.senderName.isNotBlank()}, hasConv=${entity.conversationTitle.isNotBlank()}"
                     )
 
-                    // Attach extracted thumbnail path only to the target media entity (never repeat on history or attach avatars)
-                    var entityWithThumb = if (index == targetMediaIndex && validThumb != null) {
-                        entity.copy(thumbnailPath = validThumb)
+                    val matchedThumb = perIndexThumb[index]
+                    var entityWithThumb = if (matchedThumb != null) {
+                        entity.copy(thumbnailPath = matchedThumb)
                     } else {
                         entity
                     }
 
                     // Upgrade mediaTypeHint if a picture thumbnail was captured for a custom caption / unhinted message
-                    if (index == targetMediaIndex && validThumb != null &&
+                    if (matchedThumb != null &&
                         (entityWithThumb.mediaTypeHint == null || entityWithThumb.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_NONE)) {
                         val defaultHint = if (entityWithThumb.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
                             (entityWithThumb.messageText.contains("post", ignoreCase = true) || entityWithThumb.messageText.contains("reel", ignoreCase = true))) {
@@ -220,21 +293,22 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
                 }
 
                 val insertResults = app.notificationRepository.saveNotifications(entitiesWithThumbs)
+                if (app.settingsRepository.settings.value.isAiSemanticSearchEnabled && insertResults.any { it > 0L }) {
+                    com.wamemory.app.worker.AiIndexingWorker.enqueueIncremental(app, delaySeconds = 5L)
+                }
                 AppLog.i(
                     TAG,
                     "DIAGNOSTIC: Notification save completed sourceKeyHash=${key.hashCode()}, " +
                         "parsed=${entitiesWithThumbs.size}, resultIds=${insertResults.joinToString(",")}" 
                 )
 
-                if (validThumb != null) {
-                    val targetConv = convForAvatar ?: parsedEntities.firstOrNull()?.conversationTitle
-                    val mediaHint = parsedEntities.firstOrNull { it.mediaTypeHint in eligibleMediaHints }?.mediaTypeHint
-                    val time = parsedEntities.firstOrNull()?.timestamp ?: sbn.postTime
+                perIndexThumb.forEach { (idx, thumbPath) ->
+                    val ent = entitiesWithThumbs.getOrNull(idx)
                     app.mediaRepository.registerLocalMediaFile(
-                        filePath = validThumb,
-                        conversationTitle = targetConv,
-                        mediaTypeHint = mediaHint,
-                        timestamp = time
+                        filePath = thumbPath,
+                        conversationTitle = ent?.conversationTitle ?: convForAvatar,
+                        mediaTypeHint = ent?.mediaTypeHint,
+                        timestamp = ent?.timestamp ?: sbn.postTime
                     )
                 }
 
@@ -242,57 +316,50 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
                         app.mediaRepository.hasAccessibleMediaSources()
 
                 if (hasMedia && shouldAutoScan) {
-                    AppLog.d(TAG, "Media notification detected; launching ultra-fast instant & multi-pass archive to secure file before sender can delete it")
-                    // Immediate multi-pass scan:
-                    // Pass 0: 0ms (INSTANT - captures files written prior to or immediately with the notification)
-                    // Pass 1: +100ms (100ms)
-                    // Pass 2: +200ms (300ms)
-                    // Pass 3: +300ms (600ms)
-                    // Pass 4: +400ms (1000ms = 1.0s)
-                    // Pass 5: +500ms (1500ms = 1.5s)
-                    // Pass 6: +500ms (2000ms = 2.0s) -> Captured within 2 seconds!
-                    // Pass 7: +700ms (2700ms)
-                    // Pass 8: +1000ms (3700ms)
-                    // Pass 9: +1500ms (5200ms)
+                    val scanTargetType = when (targetEntity?.mediaTypeHint) {
+                        NotificationMessageEntity.MEDIA_HINT_VOICE,
+                        NotificationMessageEntity.MEDIA_HINT_AUDIO -> com.wamemory.app.data.local.entity.MediaFileEntity.TYPE_AUDIO
+                        NotificationMessageEntity.MEDIA_HINT_VIDEO -> com.wamemory.app.data.local.entity.MediaFileEntity.TYPE_VIDEO
+                        NotificationMessageEntity.MEDIA_HINT_PHOTO -> com.wamemory.app.data.local.entity.MediaFileEntity.TYPE_IMAGE
+                        else -> null
+                    }
+                    AppLog.d(TAG, "Media notification detected (type=$scanTargetType); launching urgent newest-first archive passes")
                     serviceScope.launch {
-                        try {
-                            val instantArchived = app.mediaRepository.scanAndArchiveFolders()
-                            if (instantArchived > 0) {
-                                AppLog.i(TAG, "Instant pass (0ms) successfully archived $instantArchived incoming media files!")
-                            }
-                        } catch (_: Exception) {}
-
-                        val rapidIntervals = listOf(100L, 200L, 300L, 400L, 500L, 500L, 700L, 1000L, 1500L)
-                        for (waitMs in rapidIntervals) {
-                            kotlinx.coroutines.delay(waitMs)
+                        val recentCutoff = System.currentTimeMillis() - 10 * 60_000L
+                        val scanIntervals = listOf(0L, 300L, 900L, 2000L, 4500L)
+                        for (waitMs in scanIntervals) {
+                            if (waitMs > 0L) kotlinx.coroutines.delay(waitMs)
                             try {
-                                val archived = app.mediaRepository.scanAndArchiveFolders()
+                                val archived = app.mediaRepository.scanAndArchiveFolders(
+                                    targetMediaType = scanTargetType,
+                                    urgentRecentOnlyMillis = recentCutoff
+                                )
                                 if (archived > 0) {
-                                    AppLog.i(TAG, "Rapid pass (wait=${waitMs}ms) successfully archived $archived incoming media files before possible deletion!")
+                                    AppLog.i(TAG, "Urgent pass (wait=${waitMs}ms, type=$scanTargetType) archived $archived incoming media files")
+                                    break
                                 }
                             } catch (_: Exception) {}
                         }
                     }
-                    com.wamemory.app.worker.MediaArchiveWorker.enqueueMediaNotificationScan(app, delaySeconds = 2L)
+                    com.wamemory.app.worker.MediaArchiveWorker.enqueueMediaNotificationScan(app, delaySeconds = 1L)
                 } else if (hasMedia) {
                     AppLog.d(TAG, "Media notification detected, but no folders connected and auto-scan disabled; skipping auto-scan")
                 }
 
                 // If a deletion notice arrives, trigger an immediate emergency micro-burst in case WhatsApp is about to purge the file
                 val isDeletedNotice = parsedEntities.any {
-                    it.status == NotificationMessageEntity.STATUS_DELETED_NOTICE ||
-                    it.messageText.contains("deleted", ignoreCase = true) ||
-                    it.messageText.contains("unsent", ignoreCase = true)
+                    NotificationMessageEntity.isDeletedNotice(it.status, it.mediaTypeHint, it.messageText)
                 }
                 if (isDeletedNotice && shouldAutoScan) {
                     AppLog.i(TAG, "Deletion notice received; triggering emergency instant media pass to secure file")
                     serviceScope.launch {
                         try {
-                            app.mediaRepository.scanAndArchiveFolders()
-                            val emergencyIntervals = listOf(100L, 200L, 300L, 500L, 800L)
+                            val urgentCutoff = System.currentTimeMillis() - 15 * 60_000L
+                            app.mediaRepository.scanAndArchiveFolders(urgentRecentOnlyMillis = urgentCutoff)
+                            val emergencyIntervals = listOf(350L, 1000L)
                             for (waitMs in emergencyIntervals) {
                                 kotlinx.coroutines.delay(waitMs)
-                                app.mediaRepository.scanAndArchiveFolders()
+                                app.mediaRepository.scanAndArchiveFolders(urgentRecentOnlyMillis = urgentCutoff)
                             }
                         } catch (_: Exception) {}
                     }
@@ -311,7 +378,108 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
             sbn.packageName == NotificationMessageEntity.PKG_INSTAGRAM
         ) {
             AppLog.d(TAG, "Notification removed by system/user: pkg=${sbn.packageName}, key=${sbn.key}, id=${sbn.id}")
+            val sessionKey = sbn.key ?: "${sbn.packageName}|${sbn.id}|${sbn.tag}"
+            val endedCall = activeCallSessions.remove(sessionKey)
+            if (endedCall != null) {
+                val endedAtMillis = System.currentTimeMillis()
+                val startForDuration = if (endedCall.wasAnswered && endedCall.answeredAtMillis > 0L) {
+                    endedCall.answeredAtMillis
+                } else {
+                    endedCall.startedAtMillis
+                }
+                val app = applicationContext as WAMemoryApplication
+                serviceScope.launch {
+                    try {
+                        app.notificationRepository.finalizeCallLogDuration(
+                            packageName = endedCall.packageName,
+                            conversationId = endedCall.conversationId,
+                            rowId = endedCall.rowId,
+                            startedAtMillis = startForDuration,
+                            endedAtMillis = endedAtMillis,
+                            callTypeLabel = endedCall.callTypeLabel,
+                            wasAnswered = endedCall.wasAnswered,
+                            isOutgoing = endedCall.isOutgoing
+                        )
+                    } catch (e: Exception) {
+                        AppLog.e(TAG, "Failed finalizing call log duration", e)
+                    }
+                }
+            }
             // Truthful archive design: never delete already-captured archived records on notification dismissal
+        }
+    }
+
+    private suspend fun handleParsedCallNotifications(
+        sbn: StatusBarNotification,
+        callResults: List<CallParseResult>
+    ) {
+        val app = applicationContext as WAMemoryApplication
+        val sessionKey = sbn.key ?: "${sbn.packageName}|${sbn.id}|${sbn.tag}"
+        val now = System.currentTimeMillis()
+
+        for (result in callResults) {
+            if (!result.isLiveCall) {
+                val resolvedEntity = app.notificationRepository.resolveGenericConversationTitle(result.entity)
+                if (!NotificationMessageEntity.isGenericConversationTitle(resolvedEntity.conversationTitle)) {
+                    com.wamemory.app.util.AvatarHelper.extractAndSaveAvatar(
+                        context = applicationContext,
+                        sbn = sbn,
+                        conversationTitle = resolvedEntity.conversationTitle,
+                        packageName = resolvedEntity.packageName,
+                        targetSender = resolvedEntity.senderName,
+                        isGroup = resolvedEntity.isGroup
+                    )
+                }
+                app.notificationRepository.upsertCallLog(resolvedEntity)
+                continue
+            }
+
+            val existing = activeCallSessions[sessionKey]
+            val resolvedEntity = app.notificationRepository.resolveGenericConversationTitle(result.entity)
+            if (existing != null &&
+                existing.conversationId == resolvedEntity.conversationId &&
+                existing.callTypeLabel == result.callTypeLabel &&
+                existing.wasAnswered == result.isAnsweredOngoing
+            ) {
+                // Skip redundant 1-second timer redraws during an active call
+                continue
+            }
+
+            if (existing == null && !NotificationMessageEntity.isGenericConversationTitle(resolvedEntity.conversationTitle)) {
+                com.wamemory.app.util.AvatarHelper.extractAndSaveAvatar(
+                    context = applicationContext,
+                    sbn = sbn,
+                    conversationTitle = resolvedEntity.conversationTitle,
+                    packageName = resolvedEntity.packageName,
+                    targetSender = resolvedEntity.senderName,
+                    isGroup = resolvedEntity.isGroup
+                )
+            }
+
+            val savedId = app.notificationRepository.upsertCallLog(resolvedEntity)
+            val savedConvId = if (savedId > 0L) {
+                app.notificationRepository.getMessageConversationId(savedId) ?: resolvedEntity.conversationId
+            } else {
+                resolvedEntity.conversationId
+            }
+
+            val wasAnsweredNow = existing?.wasAnswered == true || result.isAnsweredOngoing
+            val answeredAt = when {
+                existing?.wasAnswered == true && existing.answeredAtMillis > 0L -> existing.answeredAtMillis
+                result.isAnsweredOngoing -> now
+                else -> 0L
+            }
+
+            activeCallSessions[sessionKey] = ActiveCallSession(
+                packageName = resolvedEntity.packageName,
+                conversationId = savedConvId,
+                callTypeLabel = result.callTypeLabel,
+                isOutgoing = existing?.isOutgoing ?: result.isOutgoing,
+                wasAnswered = wasAnsweredNow,
+                answeredAtMillis = answeredAt,
+                startedAtMillis = existing?.startedAtMillis ?: resolvedEntity.timestamp,
+                rowId = savedId.takeIf { it > 0L } ?: (existing?.rowId ?: -1L)
+            )
         }
     }
 

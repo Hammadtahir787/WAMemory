@@ -622,7 +622,7 @@ fun DashboardScreen(
                 }
             }
         } else {
-            itemsIndexed(recentConversations, key = { _, conv -> "${conv.packageName}_${conv.conversationTitle}" }) { index, conv ->
+            itemsIndexed(recentConversations, key = { _, conv -> "${conv.conversationId}_${conv.packageName}_${conv.conversationTitle}" }) { index, conv ->
                 ConversationItem(
                     conversation = conv,
                     modifier = Modifier.animateItem(),

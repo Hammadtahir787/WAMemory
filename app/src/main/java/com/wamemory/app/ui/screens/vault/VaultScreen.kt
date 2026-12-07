@@ -100,10 +100,8 @@ import com.wamemory.app.ui.theme.TealAccent
 import com.wamemory.app.ui.theme.TextMuted
 import com.wamemory.app.ui.theme.TextPrimary
 import com.wamemory.app.ui.theme.TextSecondary
+import com.wamemory.app.util.DateFormatters
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 @Composable
 fun VaultScreen(
@@ -934,7 +932,7 @@ private fun MediaListCard(
 ) {
     val formattedDate = remember(media.dateAddedMillis) {
         if (media.dateAddedMillis > 0)
-            SimpleDateFormat("h:mm a · dd MMM", Locale.getDefault()).format(Date(media.dateAddedMillis))
+            DateFormatters.formatTimeAndShortDate(media.dateAddedMillis)
         else "Unknown"
     }
 

@@ -14,14 +14,14 @@ import java.io.FileOutputStream
 import java.io.IOException
 
 /**
- * Extracts and saves media thumbnails from WhatsApp notification payloads.
+ * Extracts and saves media thumbnails from WhatsApp and Instagram notification payloads.
  *
- * WhatsApp notifications do NOT contain the full media file. However, they may include:
- * 1. EXTRA_PICTURE bitmap (BigPictureStyle) — a preview thumbnail of a sent/received photo
- * 2. MessagingStyle.Message.dataUri — a content:// URI for inline media (photo/sticker/GIF)
- * 3. EXTRA_LARGE_ICON bitmap — sender avatar or small preview
+ * Notifications may include genuine media payloads in:
+ * 1. MessagingStyle.Message.dataUri / raw android.messages uri — inline photo/video/audio URI
+ * 2. EXTRA_PICTURE (BigPictureStyle) / android.pictureIcon — preview bitmap of a sent/received photo
  *
- * This class extracts available preview images and saves them to app-private storage.
+ * Note: EXTRA_LARGE_ICON / android.largeIcon.big is strictly reserved for contact avatars (DPs) and
+ * must never be archived as a message media thumbnail (especially for View Once notifications).
  * The saved path is stored in NotificationMessageEntity.thumbnailPath.
  */
 object NotificationMediaExtractor {
@@ -44,7 +44,9 @@ object NotificationMediaExtractor {
         sbn: StatusBarNotification,
         entityFingerprint: String,
         messageTimestamp: Long = 0L,
-        postTimeMillis: Long = sbn.postTime
+        postTimeMillis: Long = sbn.postTime,
+        conversationTitle: String? = null,
+        isMediaOrViewOnce: Boolean = false
     ): ExtractedMedia {
         val notification = sbn.notification ?: return ExtractedMedia(null, null, null)
         val extras = notification.extras
@@ -75,10 +77,17 @@ object NotificationMediaExtractor {
 
                 for (msg in candidateMsgs) {
                     val msgDataUri = msg.dataUri
-                    val msgDataMime = msg.dataMimeType
-                    if (msgDataUri != null && msgDataMime != null) {
+                    if (msgDataUri != null) {
+                        val isVoiceMsg = msg.text?.toString()?.let { isAudioNoticeText(it) } == true
+                        val resolvedMime = (msg.dataMimeType ?: try {
+                            context.contentResolver.getType(msgDataUri)
+                        } catch (_: Exception) { null } ?: if (isVoiceMsg) "audio/mp4" else "image/jpeg").lowercase()
+                        if (isVoiceMsg && resolvedMime.startsWith("image/")) {
+                            Log.d(TAG, "Skipping image dataUri for voice/audio message: mime=$resolvedMime")
+                            continue
+                        }
                         dataUri = msgDataUri.toString()
-                        dataMimeType = msgDataMime
+                        dataMimeType = resolvedMime
                         val msgTs = if (msg.timestamp > 0L) msg.timestamp else messageTimestamp
                         val copied = copyContentUri(
                             context = context,
@@ -87,14 +96,56 @@ object NotificationMediaExtractor {
                             entityFingerprint = entityFingerprint,
                             messageTimestamp = msgTs,
                             postTimeMillis = postTimeMillis,
-                            mimeType = msgDataMime
+                            mimeType = resolvedMime
                         )
                         if (copied != null) {
                             savedPath = copied
-                            Log.d(TAG, "Extracted MessagingStyle dataUri: mime=$msgDataMime, saved=$copied")
+                            Log.d(TAG, "Extracted MessagingStyle dataUri: mime=$resolvedMime, saved=$copied")
                             break
                         } else {
-                            Log.d(TAG, "MessagingStyle dataUri present but not readable: mime=$msgDataMime")
+                            Log.d(TAG, "MessagingStyle dataUri present but not readable: mime=$resolvedMime")
+                        }
+                    }
+                }
+            } else {
+                // Fallback: raw android.messages parcelable bundles when compat MessagingStyle is unavailable
+                @Suppress("DEPRECATION")
+                val rawMessages = extras?.getParcelableArray("android.messages")
+                if (rawMessages != null) {
+                    val bundles = rawMessages.filterIsInstance<android.os.Bundle>()
+                    val targetBundle = if (messageTimestamp > 0L && bundles.isNotEmpty()) {
+                        bundles.find { it.getLong("time", 0L) == messageTimestamp }
+                            ?: bundles.minByOrNull { kotlin.math.abs(it.getLong("time", 0L) - messageTimestamp) }
+                                ?.takeIf { kotlin.math.abs(it.getLong("time", 0L) - messageTimestamp) <= 3500L }
+                    } else bundles.lastOrNull()
+
+                    val uriObj = targetBundle?.let {
+                        @Suppress("DEPRECATION")
+                        it.getParcelable<Uri>("uri") ?: it.getParcelable("dataUri")
+                    }
+                    if (uriObj != null) {
+                        val isVoiceMsg = targetBundle.getCharSequence("text")?.toString()?.let { isAudioNoticeText(it) } == true
+                        val resolvedMime = (targetBundle.getString("type")
+                            ?: targetBundle.getString("dataMimeType")
+                            ?: try { context.contentResolver.getType(uriObj) } catch (_: Exception) { null }
+                            ?: if (isVoiceMsg) "audio/mp4" else "image/jpeg").lowercase()
+                        if (!isVoiceMsg || !resolvedMime.startsWith("image/")) {
+                            dataUri = uriObj.toString()
+                            dataMimeType = resolvedMime
+                            val msgTs = targetBundle.getLong("time", 0L).takeIf { it > 0L } ?: messageTimestamp
+                            val copied = copyContentUri(
+                                context = context,
+                                uri = uriObj,
+                                packageName = pkg,
+                                entityFingerprint = entityFingerprint,
+                                messageTimestamp = msgTs,
+                                postTimeMillis = postTimeMillis,
+                                mimeType = resolvedMime
+                            )
+                            if (copied != null) {
+                                savedPath = copied
+                                Log.d(TAG, "Extracted android.messages uri: mime=$resolvedMime, saved=$copied")
+                            }
                         }
                     }
                 }
@@ -119,16 +170,15 @@ object NotificationMediaExtractor {
             val isTargetDeleted = targetText?.let {
                 it.contains("deleted", ignoreCase = true) || it.contains("unsent", ignoreCase = true)
             } == true
-            val isTargetViewOnce = targetText?.let {
-                it.contains("①") || it.contains("view once", ignoreCase = true)
-            } == true
+            val isTargetAudioOnly = targetText?.let { isAudioNoticeText(it) } == true
 
-            if (isTargetDeleted || isTargetViewOnce) {
+            if (isTargetDeleted || isTargetAudioOnly) {
                 false
             } else if (messagingStyle != null && messagingStyle.messages.size > 1) {
                 val newestMsg = messagingStyle.messages.lastOrNull()
-                val isRecentPost = messageTimestamp <= 0L || kotlin.math.abs(postTimeMillis - messageTimestamp) <= 30_000L
+                val isRecentPost = messageTimestamp <= 0L || kotlin.math.abs(postTimeMillis - messageTimestamp) <= 120_000L
                 val isCloseToNewest = newestMsg == null || messageTimestamp <= 0L ||
+                        newestMsg.timestamp == messageTimestamp ||
                         kotlin.math.abs(newestMsg.timestamp - messageTimestamp) <= 10_000L
 
                 isRecentPost && isCloseToNewest
@@ -159,7 +209,7 @@ object NotificationMediaExtractor {
                             entityFingerprint = entityFingerprint,
                             messageTimestamp = messageTimestamp,
                             postTimeMillis = postTimeMillis,
-                            suffix = "picture_icon"
+                            suffix = "pic_icon"
                         )
                         Log.d(TAG, "Extracted EXTRA_PICTURE Icon: ${bmp.width}x${bmp.height}, saved=$savedPath")
                     }
@@ -183,7 +233,7 @@ object NotificationMediaExtractor {
                             entityFingerprint = entityFingerprint,
                             messageTimestamp = messageTimestamp,
                             postTimeMillis = postTimeMillis,
-                            suffix = "picture_icon"
+                            suffix = "pic_icon"
                         )
                         Log.d(TAG, "Extracted android.pictureIcon: ${bmp.width}x${bmp.height}, saved=$savedPath")
                     }
@@ -193,9 +243,8 @@ object NotificationMediaExtractor {
             }
         }
 
-        // Note: Do NOT extract EXTRA_LARGE_ICON or EXTRA_LARGE_ICON_BIG.
-        // In WhatsApp and other messaging apps, EXTRA_LARGE_ICON is the sender's profile picture / avatar (DP).
-        // It is NOT the media attachment, and extracting it causes the contact's DP to display as the photo.
+        // Never fall back to EXTRA_LARGE_ICON / android.largeIcon.big for media or View Once
+        // previews: Android/WhatsApp uses largeIcon exclusively for the sender's circular DP.
 
         return ExtractedMedia(
             thumbnailPath = savedPath,
@@ -288,13 +337,21 @@ object NotificationMediaExtractor {
     ): String? {
         val dir = getThumbDir(context)
         val ext = when {
+            mimeType.contains("audio/mp4") || mimeType.contains("m4a") || mimeType.contains("aac") -> "m4a"
+            mimeType.contains("ogg") || mimeType.contains("opus") || mimeType.contains("oga") -> "opus"
+            mimeType.startsWith("audio/") -> when {
+                mimeType.contains("mpeg") || mimeType.contains("mp3") -> "mp3"
+                mimeType.contains("wav") -> "wav"
+                mimeType.contains("amr") -> "amr"
+                mimeType.contains("3gpp") || mimeType.contains("3gp") -> "3gp"
+                mimeType.contains("flac") -> "flac"
+                else -> "m4a"
+            }
             mimeType.contains("jpeg") || mimeType.contains("jpg") -> "jpg"
             mimeType.contains("png") -> "png"
             mimeType.contains("webp") -> "webp"
             mimeType.contains("gif") -> "gif"
             mimeType.contains("mp4") || mimeType.contains("video") -> "mp4"
-            mimeType.contains("ogg") || mimeType.contains("opus") -> "opus"
-            mimeType.contains("audio") || mimeType.contains("aac") || mimeType.contains("m4a") -> "m4a"
             mimeType.contains("pdf") -> "pdf"
             else -> "bin"
         }
@@ -356,7 +413,45 @@ object NotificationMediaExtractor {
     fun isAvatarOrDpPath(path: String?): Boolean {
         if (path.isNullOrBlank()) return false
         val lower = path.lowercase()
-        return lower.endsWith("_icon.webp") || lower.endsWith("_large_icon_big.webp")
+        return (lower.endsWith("_icon.webp") && !lower.endsWith("_picture_icon.webp")) ||
+            lower.endsWith("_large_icon_big.webp") ||
+            lower.endsWith("_large_preview.webp")
+    }
+
+    private fun isAudioNoticeText(text: String): Boolean {
+        val lower = text.lowercase()
+        return text.contains("🎤") ||
+            text.contains("🎵") ||
+            lower.contains("voice message") ||
+            lower.contains("voice note") ||
+            lower.contains("sent an audio") ||
+            lower.contains("sent a voice")
+    }
+
+    fun isPlayableAudioPath(pathOrName: String?): Boolean {
+        if (pathOrName.isNullOrBlank()) return false
+        val lower = pathOrName.lowercase()
+        return lower.endsWith(".opus") ||
+            lower.endsWith(".ogg") ||
+            lower.endsWith(".oga") ||
+            lower.endsWith(".m4a") ||
+            lower.endsWith(".aac") ||
+            lower.endsWith(".mp3") ||
+            lower.endsWith(".wav") ||
+            lower.endsWith(".amr") ||
+            lower.endsWith(".flac") ||
+            lower.endsWith(".3gp")
+    }
+
+    fun isNonAudioImagePath(pathOrName: String?): Boolean {
+        if (pathOrName.isNullOrBlank()) return false
+        val lower = pathOrName.lowercase()
+        return lower.endsWith(".webp") ||
+            lower.endsWith(".jpg") ||
+            lower.endsWith(".jpeg") ||
+            lower.endsWith(".png") ||
+            lower.endsWith(".gif") ||
+            lower.endsWith(".bmp")
     }
 
     /**

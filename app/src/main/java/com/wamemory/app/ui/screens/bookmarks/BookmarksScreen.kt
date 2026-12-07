@@ -40,9 +40,7 @@ import com.wamemory.app.ui.theme.TealAccent
 import com.wamemory.app.ui.theme.TextMuted
 import com.wamemory.app.ui.theme.TextPrimary
 import com.wamemory.app.ui.theme.TextSecondary
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import com.wamemory.app.util.DateFormatters
 
 @Composable
 fun BookmarksScreen(
@@ -110,7 +108,7 @@ private fun BookmarkRow(content: BookmarkContent, onClick: () -> Unit, onRemove:
         is BookmarkContent.Media -> Triple(
             if (content.media.mediaType == MediaFileEntity.TYPE_VIDEO) Icons.Default.Videocam else Icons.Default.Image,
             content.media.fileName,
-            "${content.media.mediaType} · ${SimpleDateFormat("d MMM, h:mm a", Locale.getDefault()).format(Date(content.media.dateAddedMillis))}"
+            "${content.media.mediaType} · ${DateFormatters.formatShortDateTime(content.media.dateAddedMillis)}"
         )
     }
     Row(

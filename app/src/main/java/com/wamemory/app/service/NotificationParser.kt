@@ -23,7 +23,28 @@ data class RawNotificationData(
     val messagingStyleMessages: List<ParsedMessagingMessage> = emptyList(),
     val textLines: List<String> = emptyList(),
     /** Display name of the device owner in MessagingStyle ("You" in most locales). */
-    val selfName: String? = null
+    val selfName: String? = null,
+    /** Explicit group flag from MessagingStyle.isGroupConversation or EXTRA_IS_GROUP_CONVERSATION. */
+    val isGroupConversation: Boolean? = null,
+    /** Android notification category (e.g., Notification.CATEGORY_CALL). */
+    val category: String? = null,
+    /** Whether the notification carries ongoing/foreground call flags. */
+    val isOngoing: Boolean = false,
+    /** Caller display name from CallStyle android.callPerson if present. */
+    val callPersonName: String? = null,
+    /** Learned Instagram account handles belonging to the device owner (for when subText is omitted). */
+    val extraSelfNames: Set<String> = emptySet(),
+    /** Peer display names extracted from Notification.EXTRA_PEOPLE_LIST (e.g. Android Person shortcuts). */
+    val extraPeopleNames: List<String> = emptyList()
+)
+
+data class CallParseResult(
+    val entity: NotificationMessageEntity,
+    val isLiveCall: Boolean,
+    val isAnsweredOngoing: Boolean,
+    val isMissed: Boolean,
+    val isOutgoing: Boolean,
+    val callTypeLabel: String
 )
 
 data class ParsedMessagingMessage(
@@ -42,11 +63,27 @@ object NotificationParser {
         NotificationMessageEntity.PKG_INSTAGRAM
     )
 
+    private fun extractCleanFallbackText(rawFallback: String?, senderName: String?): String? {
+        if (rawFallback.isNullOrBlank()) return null
+        val cleaned = if (rawFallback.contains(": ") &&
+            !senderName.isNullOrBlank() &&
+            rawFallback.substringBefore(": ").trim().equals(senderName.trim(), ignoreCase = true)
+        ) {
+            rawFallback.substringAfter(": ").trim().takeIf { it.isNotBlank() }
+        } else {
+            rawFallback.trim()
+        }
+        return cleaned?.takeIf { it.isNotBlank() && !isSummaryText(it) && !isPreviewHidden(it) }
+    }
+
     fun isSupportedPackage(packageName: String): Boolean {
         return SUPPORTED_PACKAGES.contains(packageName)
     }
 
-    fun parseStatusBarNotification(sbn: StatusBarNotification): List<NotificationMessageEntity> {
+    fun parseStatusBarNotification(
+        sbn: StatusBarNotification,
+        extraSelfNames: Set<String> = emptySet()
+    ): List<NotificationMessageEntity> {
         if (!isSupportedPackage(sbn.packageName)) {
             return emptyList()
         }
@@ -66,36 +103,56 @@ object NotificationParser {
         val category = notification.category
         val isExplicitSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0
 
-        // 0. Drop notifications that are not chat messages: upload/download progress,
-        // backups, call screens, "checking for new messages" sync, etc.
-        if (isNonMessageNotification(sbn.packageName, notification, title, text ?: bigText)) {
-            AppLog.i(TAG, "DIAGNOSTIC: Discarding non-message notification pkg=${sbn.packageName}, id=${sbn.id}, category=$category")
-            return emptyList()
-        }
-
         // 1. Extract messaging style messages if available (via AndroidX or raw android.messages parcelables)
         val messagingMessages = mutableListOf<ParsedMessagingMessage>()
         val messagingStyle = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notification)
-        val selfName = messagingStyle?.user?.name?.toString()?.takeIf { it.isNotBlank() }
-            ?: (if (sbn.packageName == NotificationMessageEntity.PKG_INSTAGRAM) subText?.takeIf { it.isNotBlank() && !it.equals("Instagram", true) } else null)
+        val explicitIsGroup: Boolean? = when {
+            messagingStyle != null -> messagingStyle.isGroupConversation
+            extras.containsKey(NotificationCompat.EXTRA_IS_GROUP_CONVERSATION) ->
+                extras.getBoolean(NotificationCompat.EXTRA_IS_GROUP_CONVERSATION)
+            else -> null
+        }
+        val selfFromStyle = messagingStyle?.user?.name?.toString()?.trim()
+            ?.takeIf { it.isNotBlank() && !isSelfName(it) && !isGenericAppTitle(it) }
+        val selfFromExtra = extras.getCharSequence("android.selfDisplayName")?.toString()?.trim()
+            ?.takeIf { it.isNotBlank() && !isSelfName(it) && !isGenericAppTitle(it) }
+        val selfFromSub = if (sbn.packageName == NotificationMessageEntity.PKG_INSTAGRAM) {
+            subText?.trim()?.removePrefix("(")?.removeSuffix(")")?.trim()
+                ?.takeIf { it.isNotBlank() && !isGenericAppTitle(it) && !isSummaryText(it) }
+        } else null
+        val selfName = selfFromStyle ?: selfFromExtra ?: selfFromSub
+
+        val peopleListNames = mutableListOf<String>()
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            try {
+                @Suppress("DEPRECATION")
+                val people = extras.getParcelableArrayList<android.app.Person>(Notification.EXTRA_PEOPLE_LIST)
+                people?.forEach { person ->
+                    val pName = NotificationMessageEntity.normalizeTitle(person?.name?.toString())
+                    if (!pName.isNullOrBlank() &&
+                        !isSelfName(pName, selfName, extraSelfNames) &&
+                        !isGenericAppTitle(pName) &&
+                        !isSummaryText(pName)
+                    ) {
+                        peopleListNames.add(pName)
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
         if (messagingStyle != null) {
             for (msg in messagingStyle.messages) {
                 // A null person means the message was sent by the device owner ("You").
                 // User requirement: Do not record or show self-sent ("You") messages, only incoming messages from senders.
                 val rawSenderName = msg.person?.name?.toString()
-                if (msg.person == null || isSelfName(rawSenderName, selfName)) {
+                if (msg.person == null || isSelfName(rawSenderName, selfName, extraSelfNames)) {
                     AppLog.d(TAG, "DIAGNOSTIC: Skipping outgoing/self message in MessagingStyle: text=${msg.text}")
                     continue
                 }
                 val senderName = rawSenderName ?: selfName ?: SELF_SENDER
                 var msgText = msg.text?.toString()
                 if (msgText.isNullOrBlank()) {
-                    val rawFallback = text?.takeIf { it.isNotBlank() } ?: bigText?.takeIf { it.isNotBlank() }
-                    val cleanFallback = if (rawFallback != null && rawFallback.contains(": ")) {
-                        rawFallback.substringAfter(": ").trim().takeIf { it.isNotBlank() }
-                    } else rawFallback?.trim()
-
-                    if (!cleanFallback.isNullOrBlank() && !isSummaryText(cleanFallback) && !isPreviewHidden(cleanFallback)) {
+                    val cleanFallback = extractCleanFallbackText(text?.takeIf { it.isNotBlank() } ?: bigText?.takeIf { it.isNotBlank() }, senderName)
+                    if (cleanFallback != null) {
                         msgText = cleanFallback
                     } else if (msg.dataUri != null) {
                         val mime = msg.dataMimeType ?: ""
@@ -127,18 +184,14 @@ object NotificationParser {
                 for (item in rawMessages) {
                     if (item is Bundle) {
                         val senderName = item.getCharSequence("sender")?.toString()
-                        if (isSelfName(senderName, selfName)) {
+                        if (isSelfName(senderName, selfName, extraSelfNames)) {
                             continue
                         }
                         var msgText = item.getCharSequence("text")?.toString()
                         val msgTime = item.getLong("time", 0L)
                         if (msgText.isNullOrBlank()) {
-                            val rawFallback = text?.takeIf { it.isNotBlank() } ?: bigText?.takeIf { it.isNotBlank() }
-                            val cleanFallback = if (rawFallback != null && rawFallback.contains(": ")) {
-                                rawFallback.substringAfter(": ").trim().takeIf { it.isNotBlank() }
-                            } else rawFallback?.trim()
-
-                            if (!cleanFallback.isNullOrBlank() && !isSummaryText(cleanFallback) && !isPreviewHidden(cleanFallback)) {
+                            val cleanFallback = extractCleanFallbackText(text?.takeIf { it.isNotBlank() } ?: bigText?.takeIf { it.isNotBlank() }, senderName)
+                            if (cleanFallback != null) {
                                 msgText = cleanFallback
                             } else if (item.containsKey("dataUri") || item.containsKey("uri")) {
                                 val mime = item.getString("type") ?: item.getString("dataMimeType") ?: ""
@@ -164,6 +217,14 @@ object NotificationParser {
                     }
                 }
             }
+        }
+
+        // 0. Drop notifications that are not chat messages (progress bars, system/call notices),
+        // but never drop a real MessagingStyle / android.messages chat batch on loose text heuristics.
+        val hasStructuredMessages = messagingMessages.isNotEmpty()
+        if (isNonMessageNotification(sbn.packageName, notification, title, text ?: bigText, hasStructuredMessages)) {
+            AppLog.i(TAG, "DIAGNOSTIC: Discarding non-message notification pkg=${sbn.packageName}, id=${sbn.id}, category=$category")
+            return emptyList()
         }
 
         // 2. Extract textLines (InboxStyle or multi-message updates)
@@ -199,7 +260,10 @@ object NotificationParser {
         // (for example, "Sent a photo") but only have the summary post time, so they
         // cannot be safely identified as separate messages. Keep the individual
         // MessagingStyle notification as the authoritative capture.
-        if (shouldIgnoreExplicitGroupSummary(isExplicitSummary, messagingMessages, parsedLines)) {
+        val hasSingleInstaFallback = sbn.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
+            ((!text.isNullOrBlank() && !isSummaryText(text) && !isPreviewHidden(text)) ||
+                (!bigText.isNullOrBlank() && !isSummaryText(bigText) && !isPreviewHidden(bigText)))
+        if (shouldIgnoreExplicitGroupSummary(isExplicitSummary, messagingMessages, parsedLines, hasSingleInstaFallback)) {
             AppLog.i(TAG, "DIAGNOSTIC: Discarding explicit group summary without MessagingStyle messages or text lines")
             return emptyList()
         }
@@ -213,8 +277,8 @@ object NotificationParser {
             ?: hiddenConversationTitle?.takeIf { it.isNotBlank() }
             ?: messagingStyle?.conversationTitle?.toString()?.takeIf { it.isNotBlank() }
 
-        val effectiveRawTitle = if (isGenericAppTitle(title) || isSelfName(title, selfName)) {
-            bigTitle?.takeUnless { isGenericAppTitle(it) || isSelfName(it, selfName) } ?: title
+        val effectiveRawTitle = if (isGenericAppTitle(title) || isSelfName(title, selfName, extraSelfNames)) {
+            bigTitle?.takeUnless { isGenericAppTitle(it) || isSelfName(it, selfName, extraSelfNames) } ?: title
         } else {
             title
         }
@@ -234,12 +298,324 @@ object NotificationParser {
             isGroupSummary = isGroupSummary,
             messagingStyleMessages = messagingMessages,
             textLines = parsedLines,
-            selfName = selfName
+            selfName = selfName,
+            isGroupConversation = explicitIsGroup,
+            extraSelfNames = extraSelfNames,
+            extraPeopleNames = peopleListNames
         )
 
         val parsedResults = parseRawData(raw)
         AppLog.i(TAG, "DIAGNOSTIC: parseStatusBarNotification produced ${parsedResults.size} entities")
         return parsedResults
+    }
+
+    fun parseCallStatusBarNotification(sbn: StatusBarNotification): List<CallParseResult> {
+        if (!isSupportedPackage(sbn.packageName)) return emptyList()
+        val notification = sbn.notification ?: return emptyList()
+        val extras = notification.extras ?: Bundle()
+
+        // Never hijack a real MessagingStyle / android.messages chat notification as a call log
+        // unless Android explicitly tagged it as CATEGORY_CALL.
+        val hasChatMessages = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notification) != null ||
+            extras.getParcelableArray("android.messages") != null
+        if (hasChatMessages && notification.category != Notification.CATEGORY_CALL) {
+            return emptyList()
+        }
+
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()
+        val summaryText = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString()
+        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+        val conversationTitle = extras.getCharSequence(NotificationCompat.EXTRA_CONVERSATION_TITLE)?.toString()
+            ?: extras.getCharSequence("android.hiddenConversationTitle")?.toString()
+        val bigTitle = extras.getCharSequence(Notification.EXTRA_TITLE_BIG)?.toString()
+        val rawTextLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotBlank) }
+            ?: emptyList()
+
+        val callPersonName = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            extras.getParcelable<android.app.Person>("android.callPerson")?.name?.toString()?.takeIf { it.isNotBlank() }
+        } else null
+
+        val isExplicitGroup = if (extras.containsKey(NotificationCompat.EXTRA_IS_GROUP_CONVERSATION)) {
+            extras.getBoolean(NotificationCompat.EXTRA_IS_GROUP_CONVERSATION)
+        } else null
+
+        val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0 ||
+            (notification.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0
+
+        val effectiveRawTitle = if (isGenericAppTitle(title)) {
+            bigTitle?.takeUnless { isGenericAppTitle(it) } ?: title
+        } else title
+
+        val raw = RawNotificationData(
+            packageName = sbn.packageName,
+            notificationKey = sbn.key ?: "",
+            notificationId = sbn.id,
+            notificationTag = sbn.tag,
+            postTime = sbn.postTime,
+            title = effectiveRawTitle,
+            text = text,
+            subText = subText,
+            summaryText = summaryText,
+            bigText = bigText,
+            conversationTitle = conversationTitle,
+            isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0,
+            textLines = rawTextLines,
+            isGroupConversation = isExplicitGroup,
+            category = notification.category,
+            isOngoing = isOngoing,
+            callPersonName = callPersonName
+        )
+        return parseCallNotification(raw)
+    }
+
+    private val CALL_MISSED_REGEX = Regex(
+        "(?:\\bmissed (?:\\d+\\s+)?(?:group\\s+)?(?:voice|video|audio)?\\s*calls?\\b|\\byou missed a call\\b|\\b\\d+\\s+missed calls?\\b)",
+        RegexOption.IGNORE_CASE
+    )
+    private val CALL_STATUS_PHRASE_REGEX = Regex(
+        "^(?:\\d+\\s+)?(?:incoming|ongoing|outgoing|missed|declined|unanswered|ended)?\\s*(?:group\\s+)?(?:voice|video|audio)?\\s*calls?(?:\\s*[·•:-].*)?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val CALL_SIGNAL_REGEX = Regex(
+        "(incoming (?:voice|video|audio|group )?call|ongoing (?:voice|video|audio|group )?call|outgoing (?:voice|video|audio|group )?call|whatsapp (?:voice|video) call|instagram (?:audio|video) call|started a video chat|is calling you|tap to return to call|voice call in progress|video call in progress|^(?:calling|ringing)(?:\\u2026|\\.{1,3})?$)",
+        RegexOption.IGNORE_CASE
+    )
+    private val CALL_DURATION_TICK_REGEX = Regex("^\\d{1,2}:\\d{2}(?::\\d{2})?$")
+
+    private fun isCallDescriptor(value: String?): Boolean {
+        if (value.isNullOrBlank()) return true
+        val trimmed = value.trim()
+        if (isGenericAppTitle(trimmed) || isSelfName(trimmed)) return true
+        if (CALL_DURATION_TICK_REGEX.matches(trimmed)) return true
+        if (CALL_STATUS_PHRASE_REGEX.matches(trimmed)) return true
+        val lower = trimmed.lowercase()
+        return lower.startsWith("calling") ||
+            lower.startsWith("ringing") ||
+            lower.startsWith("connecting") ||
+            lower.startsWith("reconnecting") ||
+            lower == "tap to return to call" ||
+            lower.startsWith("missed call") ||
+            lower.startsWith("missed voice call") ||
+            lower.startsWith("missed video call") ||
+            lower.startsWith("missed audio call")
+    }
+
+    private fun cleanCallContactCandidate(candidate: String?): String? {
+        if (candidate.isNullOrBlank()) return null
+        var cleaned = candidate.trim()
+            .replace(Regex("\\s+(?:is calling you|started a video chat|started a video call|invited you to.*)\\s*$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^you missed a call from\\s+", RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (cleaned.contains(": ") && CALL_SIGNAL_REGEX.containsMatchIn(cleaned.substringAfter(": "))) {
+            cleaned = cleaned.substringBefore(": ").trim()
+        }
+        val normalized = NotificationMessageEntity.normalizeTitle(cleaned) ?: cleaned
+        if (normalized.isBlank() || isCallDescriptor(normalized)) return null
+        return normalized
+    }
+
+    fun parseCallNotification(raw: RawNotificationData): List<CallParseResult> {
+        if (!isSupportedPackage(raw.packageName)) return emptyList()
+        if (raw.messagingStyleMessages.isNotEmpty() && raw.category != Notification.CATEGORY_CALL) {
+            return emptyList()
+        }
+
+        val title = raw.title?.trim()
+        val text = raw.text?.trim()
+        val bigText = raw.bigText?.trim()
+        val convTitle = raw.conversationTitle?.trim()
+        val combined = listOfNotNull(title, text, bigText, raw.summaryText, raw.subText)
+            .joinToString(" ")
+            .trim()
+
+        // Guard out non-call system progress/backup/story noise
+        if (combined.contains("checking for new messages", ignoreCase = true) ||
+            combined.contains("backup", ignoreCase = true) ||
+            combined.contains("restor", ignoreCase = true) ||
+            combined.contains("story", ignoreCase = true) ||
+            combined.contains("linked device", ignoreCase = true)
+        ) {
+            return emptyList()
+        }
+
+        val isMissed = CALL_MISSED_REGEX.containsMatchIn(combined) ||
+            raw.textLines.any { CALL_MISSED_REGEX.containsMatchIn(it) }
+
+        val isLiveSignal = !isMissed && (
+            raw.category == Notification.CATEGORY_CALL ||
+                CALL_SIGNAL_REGEX.containsMatchIn(text.orEmpty()) ||
+                CALL_SIGNAL_REGEX.containsMatchIn(bigText.orEmpty())
+            )
+
+        if (!isMissed && !isLiveSignal) return emptyList()
+
+        // Bundled multi-contact missed call summary (e.g., "Ali: Missed voice call", "Sara: Missed video call")
+        if (isMissed && raw.textLines.size > 1 && raw.textLines.all { it.contains(": ") }) {
+            val lineResults = raw.textLines.mapNotNull { line ->
+                val senderPart = line.substringBefore(": ").trim()
+                val descPart = line.substringAfter(": ").trim()
+                val contact = cleanCallContactCandidate(senderPart) ?: return@mapNotNull null
+                val isLineVideo = descPart.contains("video", ignoreCase = true)
+                val lineCallType = if (isLineVideo) "Video call" else "Voice call"
+                val lineText = if (isLineVideo) "Missed video call" else "Missed voice call"
+                val isGroup = raw.isGroupConversation == true || descPart.contains("group", ignoreCase = true)
+                val entity = buildCallEntity(
+                    raw = raw,
+                    conversationTitle = contact,
+                    senderName = contact,
+                    isGroup = isGroup,
+                    messageText = lineText,
+                    isMissed = true
+                )
+                CallParseResult(
+                    entity = entity,
+                    isLiveCall = false,
+                    isAnsweredOngoing = false,
+                    isMissed = true,
+                    isOutgoing = false,
+                    callTypeLabel = lineCallType
+                )
+            }
+            if (lineResults.isNotEmpty()) return lineResults
+        }
+
+        val isVideo = combined.contains("video", ignoreCase = true)
+        val callTypeLabel = if (isVideo) "Video call" else "Voice call"
+        val isOutgoing = !isMissed && (
+            combined.contains("outgoing", ignoreCase = true) ||
+                combined.contains("calling", ignoreCase = true) ||
+                combined.contains("ringing", ignoreCase = true)
+            )
+        val isAnsweredOngoing = !isMissed && !isOutgoing && (
+            combined.contains("ongoing", ignoreCase = true) ||
+                CALL_DURATION_TICK_REGEX.containsMatchIn(text.orEmpty()) ||
+                combined.contains("tap to return to call", ignoreCase = true) ||
+                combined.contains("voice call in progress", ignoreCase = true) ||
+                combined.contains("video call in progress", ignoreCase = true)
+            )
+
+        val normConvTitle = cleanCallContactCandidate(convTitle)
+        val normPerson = cleanCallContactCandidate(raw.callPersonName)
+        val isGroup = (raw.isGroupConversation == true) ||
+            combined.contains("group voice call", ignoreCase = true) ||
+            combined.contains("group video call", ignoreCase = true) ||
+            combined.contains("group audio call", ignoreCase = true) ||
+            (normConvTitle != null && normPerson != null && !normConvTitle.equals(normPerson, ignoreCase = true))
+
+        val resolvedConvTitle = if (isGroup) {
+            normConvTitle
+                ?: cleanCallContactCandidate(title)
+                ?: cleanCallContactCandidate(text)
+                ?: normPerson
+        } else {
+            normPerson
+                ?: normConvTitle
+                ?: cleanCallContactCandidate(title)
+                ?: cleanCallContactCandidate(text)
+                ?: cleanCallContactCandidate(bigText)
+                ?: raw.textLines.firstNotNullOfOrNull { cleanCallContactCandidate(it) }
+        }
+
+        val finalConvTitle = resolvedConvTitle
+            ?: if (!raw.notificationTag.isNullOrBlank()) {
+                when (raw.packageName) {
+                    NotificationMessageEntity.PKG_INSTAGRAM -> "Instagram"
+                    else -> "WhatsApp"
+                }
+            } else {
+                // Never guess or pollute unrelated chats when contact identity is absent and untagged
+                return emptyList()
+            }
+
+        val senderName = if (isGroup && normPerson != null) normPerson else finalConvTitle
+
+        val messageText = when {
+            isMissed -> if (isVideo) "Missed video call" else "Missed voice call"
+            isAnsweredOngoing -> "Ongoing ${callTypeLabel.lowercase()}"
+            isOutgoing -> "Outgoing ${callTypeLabel.lowercase()}"
+            else -> "Incoming ${callTypeLabel.lowercase()}"
+        }
+
+        val entity = buildCallEntity(
+            raw = raw,
+            conversationTitle = finalConvTitle,
+            senderName = senderName,
+            isGroup = isGroup,
+            messageText = messageText,
+            isMissed = isMissed
+        )
+        return listOf(
+            CallParseResult(
+                entity = entity,
+                isLiveCall = !isMissed,
+                isAnsweredOngoing = isAnsweredOngoing,
+                isMissed = isMissed,
+                isOutgoing = isOutgoing,
+                callTypeLabel = callTypeLabel
+            )
+        )
+    }
+
+    private fun buildCallEntity(
+        raw: RawNotificationData,
+        conversationTitle: String,
+        senderName: String,
+        isGroup: Boolean,
+        messageText: String,
+        isMissed: Boolean
+    ): NotificationMessageEntity {
+        val ts = raw.postTime.takeIf { it > 0 } ?: System.currentTimeMillis()
+        val fp = NotificationMessageEntity.generateFingerprint(
+            packageName = raw.packageName,
+            conversationTitle = conversationTitle,
+            senderName = senderName,
+            messageText = messageText,
+            timestamp = ts,
+            notificationKey = raw.notificationKey,
+            postTimeMillis = ts,
+            isMessagingStyle = false
+        )
+        val captureFp = NotificationMessageEntity.generateCaptureFingerprint(
+            packageName = raw.packageName,
+            conversationTitle = conversationTitle,
+            senderName = senderName,
+            messageText = messageText,
+            notificationKey = raw.notificationKey,
+            notificationId = raw.notificationId,
+            notificationTag = raw.notificationTag,
+            postTimeMillis = ts
+        )
+        val convId = NotificationMessageEntity.generateConversationId(
+            packageName = raw.packageName,
+            isGroup = isGroup,
+            conversationTitle = conversationTitle
+        )
+        return NotificationMessageEntity(
+            packageName = raw.packageName,
+            conversationTitle = conversationTitle,
+            senderName = senderName,
+            messageText = messageText,
+            timestamp = ts,
+            postTimeMillis = ts,
+            isGroup = isGroup,
+            groupTitle = if (isGroup) conversationTitle else null,
+            notificationKey = raw.notificationKey,
+            notificationId = raw.notificationId,
+            notificationTag = raw.notificationTag,
+            subText = raw.subText,
+            summaryText = raw.summaryText,
+            isHiddenPreview = false,
+            mediaTypeHint = NotificationMessageEntity.MEDIA_HINT_NONE,
+            status = NotificationMessageEntity.STATUS_CALL_LOG,
+            isRead = !isMissed,
+            fingerprint = fp,
+            captureFingerprint = captureFp,
+            conversationId = convId
+        )
     }
 
     fun parseRawData(raw: RawNotificationData): List<NotificationMessageEntity> {
@@ -257,26 +633,53 @@ object NotificationParser {
 
         // Case 1: MessagingStyle with individual messages
         if (raw.messagingStyleMessages.isNotEmpty()) {
+            val convAtSplit = splitSenderAtGroup(raw.conversationTitle)
+            val titleAtSplit = splitSenderAtGroup(raw.title)
+            val rawConvCandidate = convAtSplit?.second ?: raw.conversationTitle
+
             val isInstaTitleHandle = isInstagramUserHandle(raw.title, raw)
-            val isGenericTitle = isGenericAppTitle(raw.title) || isSelfName(raw.title, raw.selfName) || isInstaTitleHandle
-            val normalizedTitle = NotificationMessageEntity.normalizeTitle(raw.title)
-            val normalizedConv = NotificationMessageEntity.normalizeTitle(raw.conversationTitle)
-                ?.takeUnless { isSelfName(it, raw.selfName) || isInstagramUserHandle(it, raw) }
-            val normalizedSub = NotificationMessageEntity.normalizeTitle(usableSubText)
-                ?.takeUnless { isSelfName(it, raw.selfName) || isInstagramUserHandle(it, raw) }
+            val isGenericTitle = isGenericAppTitle(raw.title) ||
+                isSelfName(raw.title, raw.selfName, raw.extraSelfNames) ||
+                isInstaTitleHandle
+            val normalizedTitle = if (titleAtSplit != null) titleAtSplit.second else NotificationMessageEntity.normalizeTitle(raw.title)
+            val normalizedConv = cleanConversationCandidate(rawConvCandidate, raw)
+            val normalizedSub = cleanConversationCandidate(usableSubText, raw)
 
-            val otherSender = raw.messagingStyleMessages
-                .mapNotNull { NotificationMessageEntity.normalizeTitle(it.sender) }
-                .lastOrNull { !isSelfName(it, raw.selfName) && !isInstagramUserHandle(it, raw) }
-                ?: raw.messagingStyleMessages
-                    .mapNotNull { NotificationMessageEntity.normalizeTitle(it.sender) }
-                    .firstOrNull { !isSelfName(it, raw.selfName) && !isInstagramUserHandle(it, raw) }
+            val distinctNonSelfSenders = raw.messagingStyleMessages
+                .mapNotNull { rawMsg ->
+                    val sSplit = splitSenderAtGroup(rawMsg.sender)
+                    sSplit?.first ?: NotificationMessageEntity.normalizeTitle(rawMsg.sender)
+                }
+                .filter { !isSelfName(it, raw.selfName, raw.extraSelfNames) && !isInstagramUserHandle(it, raw) }
+                .distinctBy { it.lowercase() }
 
-            val rawConvTitle = if (raw.packageName == NotificationMessageEntity.PKG_INSTAGRAM) {
-                if (!normalizedConv.isNullOrBlank() && normalizedConv != raw.title && normalizedConv != raw.subText) {
-                    normalizedConv
-                } else {
-                    otherSender ?: (if (!isGenericTitle && !isInstaTitleHandle) normalizedTitle else null)
+            val otherSender = distinctNonSelfSenders.lastOrNull()
+
+            // True when Android delivered a multi-chat bundle with MessagingStyle messages
+            // from multiple distinct senders without a confirmed group thread title or group header.
+            val isBundledWithoutGroupHeader = raw.isGroupSummary || isGenericTitle || isInstaTitleHandle
+            val isMultiSenderSummaryBundle = isBundledWithoutGroupHeader &&
+                normalizedConv.isNullOrBlank() &&
+                normalizedSub.isNullOrBlank() &&
+                titleAtSplit == null &&
+                distinctNonSelfSenders.size > 1 &&
+                raw.isGroupConversation != true
+
+            val rawConvTitle = if (isMultiSenderSummaryBundle) {
+                null
+            } else if (raw.packageName == NotificationMessageEntity.PKG_INSTAGRAM) {
+                val convLooksLikeSelfHandle = raw.isGroupConversation != true &&
+                    distinctNonSelfSenders.size == 1 &&
+                    !normalizedConv.isNullOrBlank() &&
+                    !otherSender.isNullOrBlank() &&
+                    !normalizedConv.equals(otherSender, ignoreCase = true) &&
+                    normalizedConv.startsWith("_")
+                when {
+                    convLooksLikeSelfHandle -> otherSender
+                    !normalizedConv.isNullOrBlank() -> normalizedConv
+                    raw.isGroupConversation == true && !isGenericTitle && !isInstaTitleHandle && !normalizedTitle.isNullOrBlank() ->
+                        normalizedTitle
+                    else -> otherSender ?: (if (!isGenericTitle && !isInstaTitleHandle) normalizedTitle else null)
                 }
             } else {
                 normalizedConv
@@ -288,40 +691,73 @@ object NotificationParser {
                 ?: otherSender
                 ?: defaultFallbackTitle
 
-            val isGroup = if (raw.packageName == NotificationMessageEntity.PKG_INSTAGRAM) {
-                !raw.conversationTitle.isNullOrBlank() &&
-                        !isInstagramUserHandle(raw.conversationTitle, raw) &&
-                        raw.conversationTitle != otherSender &&
-                        raw.conversationTitle != raw.title &&
-                        raw.conversationTitle != raw.subText
+            val hasAtGroupHeader = convAtSplit != null || titleAtSplit != null
+            val isGroup = if (isMultiSenderSummaryBundle) {
+                false
+            } else if (hasAtGroupHeader) {
+                true
+            } else if (raw.packageName == NotificationMessageEntity.PKG_INSTAGRAM) {
+                raw.isGroupConversation == true || distinctNonSelfSenders.size > 1
+            } else if (raw.isGroupConversation != null) {
+                raw.isGroupConversation
             } else {
-                raw.conversationTitle != null && normalizedConv != null || !usableSubText.isNullOrBlank()
+                !normalizedSub.isNullOrBlank() ||
+                    distinctNonSelfSenders.size > 1 ||
+                    (normalizedConv != null && otherSender != null && !normalizedConv.equals(otherSender, ignoreCase = true))
             }
             val extractedTexts = mutableSetOf<String>()
 
             for (msg in raw.messagingStyleMessages) {
-                val normalizedMsgSender = NotificationMessageEntity.normalizeTitle(msg.sender)
+                val msgAtSplit = splitSenderAtGroup(msg.sender)
+                val normalizedMsgSender = msgAtSplit?.first ?: NotificationMessageEntity.normalizeTitle(msg.sender)
                 var sender = normalizedMsgSender
+                    ?: titleAtSplit?.first?.takeUnless { isSelfName(it, raw.selfName, raw.extraSelfNames) }
                     ?: (if (!isGenericTitle && !isInstaTitleHandle) normalizedTitle else null)
                     ?: convTitle
-                if (isSelfName(sender, raw.selfName)) {
+                if (isSelfName(sender, raw.selfName, raw.extraSelfNames)) {
                     continue
                 }
+                var msgConvTitle = when {
+                    isMultiSenderSummaryBundle && msgAtSplit != null -> msgAtSplit.second
+                    isMultiSenderSummaryBundle && !normalizedMsgSender.isNullOrBlank() -> normalizedMsgSender
+                    msgAtSplit != null && (NotificationMessageEntity.isGenericConversationTitle(convTitle) || convTitle.equals(msg.sender?.trim(), true)) ->
+                        msgAtSplit.second
+                    else -> convTitle
+                }
+                var msgIsGroup = if (isMultiSenderSummaryBundle && msgAtSplit != null) true else isGroup
                 var text = msg.text ?: continue
 
-                // Handle colon format in messaging text (e.g. "Muhammad Suleman: Reacted 😂 to your message.")
-                if (text.contains(": ") && (sender == convTitle || isInstagramUserHandle(sender, raw) || isGenericAppTitle(sender))) {
-                    val colonSender = text.substringBefore(": ").trim()
+                // Only parse leading "Sender: text" when the sender is a generic/account placeholder
+                // OR an explicit group title; never split 1-on-1 DM text (e.g. reactions or URLs/colons).
+                val canExtractColonSender = isInstagramUserHandle(sender, raw) ||
+                    isGenericAppTitle(sender) ||
+                    (msgIsGroup && sender.equals(msgConvTitle, ignoreCase = true))
+                if (canExtractColonSender && text.contains(": ")) {
+                    val colonSender = NotificationMessageEntity.normalizeTitle(text.substringBefore(": ").trim())
                     val colonRest = text.substringAfter(": ").trim()
-                    if (colonSender.isNotBlank() && colonRest.isNotBlank() && !isInstagramUserHandle(colonSender, raw)) {
-                        if (isSelfName(colonSender, raw.selfName)) {
+                    if (colonSender != null &&
+                        colonRest.isNotBlank() &&
+                        !isInstagramUserHandle(colonSender, raw) &&
+                        !isInvalidColonSenderCandidate(colonSender)
+                    ) {
+                        if (isSelfName(colonSender, raw.selfName, raw.extraSelfNames)) {
                             continue
                         }
-                        sender = colonSender
-                        text = colonRest
-                        if (isInstagramUserHandle(convTitle, raw) || convTitle == defaultFallbackTitle) {
-                            convTitle = colonSender
+                        val colonAtSplit = splitSenderAtGroup(colonSender)
+                        if (colonAtSplit != null) {
+                            sender = colonAtSplit.first
+                            msgConvTitle = colonAtSplit.second
+                            msgIsGroup = true
+                        } else {
+                            sender = colonSender
+                            if (isInstagramUserHandle(msgConvTitle, raw) ||
+                                isGenericAppTitle(msgConvTitle) ||
+                                NotificationMessageEntity.isGenericConversationTitle(msgConvTitle)
+                            ) {
+                                msgConvTitle = colonSender
+                            }
                         }
+                        text = colonRest
                     }
                 }
                 extractedTexts.add(text.trim())
@@ -329,12 +765,12 @@ object NotificationParser {
                 results.add(
                     createEntity(
                         raw = raw,
-                        conversationTitle = convTitle,
+                        conversationTitle = msgConvTitle,
                         senderName = sender,
                         text = text,
                         timestamp = if (msg.timestamp > 0) msg.timestamp else raw.postTime,
-                        isGroup = isGroup,
-                        groupTitle = if (isGroup) convTitle else null,
+                        isGroup = msgIsGroup,
+                        groupTitle = if (msgIsGroup) msgConvTitle else null,
                         isMessagingStyle = true
                     )
                 )
@@ -357,40 +793,72 @@ object NotificationParser {
                 val finalSender = extraSender
                     ?: (if (!isGenericTitle) normalizedTitle else null)
                     ?: convTitle
+                val extraConvTitle = if (isMultiSenderSummaryBundle && !extraSender.isNullOrBlank()) {
+                    extraSender
+                } else {
+                    convTitle
+                }
+                val extraIsGroup = if (isMultiSenderSummaryBundle) false else (isGroup || isGroupMsg)
 
                 if (!isSelfName(finalSender, raw.selfName)) {
                     results.add(
                         createEntity(
                             raw = raw,
-                            conversationTitle = convTitle,
+                            conversationTitle = extraConvTitle,
                             senderName = finalSender,
                             text = extraMessage,
                             timestamp = raw.postTime,
-                            isGroup = isGroup || isGroupMsg,
-                            groupTitle = if (isGroup || isGroupMsg) convTitle else null,
+                            isGroup = extraIsGroup,
+                            groupTitle = if (extraIsGroup) extraConvTitle else null,
                             isMessagingStyle = false
                         )
                     )
                 }
             }
 
-            val filteredResults = results.filterNot { isSelfName(it.senderName, raw.selfName) || isSelfName(it.conversationTitle, raw.selfName) }
+            val filteredResults = results.filterNot {
+                isSelfName(it.senderName, raw.selfName, raw.extraSelfNames) ||
+                    isSelfName(it.conversationTitle, raw.selfName, raw.extraSelfNames)
+            }
             return assignCaptureOccurrences(raw, filteredResults)
         }
 
         // Case 2: Multi-line inbox updates (EXTRA_TEXT_LINES)
         if (raw.textLines.isNotEmpty()) {
-            val isGenericTitle = isGenericAppTitle(raw.title)
-            val normalizedTitle = NotificationMessageEntity.normalizeTitle(raw.title)
-            val normalizedConv = NotificationMessageEntity.normalizeTitle(raw.conversationTitle)
-            val normalizedSub = NotificationMessageEntity.normalizeTitle(usableSubText)
+            val convAtSplit = splitSenderAtGroup(raw.conversationTitle)
+            val titleAtSplit = splitSenderAtGroup(raw.title)
+            val isInstaTitleHandle = isInstagramUserHandle(raw.title, raw)
+            val isGenericTitle = isGenericAppTitle(raw.title) ||
+                isSelfName(raw.title, raw.selfName, raw.extraSelfNames) ||
+                isInstaTitleHandle
+            val normalizedTitle = titleAtSplit?.second ?: NotificationMessageEntity.normalizeTitle(raw.title)
+            val normalizedConv = cleanConversationCandidate(convAtSplit?.second ?: raw.conversationTitle, raw)
+            val normalizedSub = cleanConversationCandidate(usableSubText, raw)
 
             val rawConvTitle = normalizedConv
                 ?: normalizedSub
                 ?: (if (!isGenericTitle && !normalizedTitle.isNullOrBlank()) normalizedTitle else null)
 
             val convTitle = rawConvTitle ?: defaultFallbackTitle
-            val isGroup = raw.conversationTitle != null || !usableSubText.isNullOrBlank()
+            val hasExplicitGroup = raw.isGroupConversation
+                ?: (convAtSplit != null || titleAtSplit != null || !normalizedConv.isNullOrBlank() || !normalizedSub.isNullOrBlank())
+
+            val distinctLineSenders = raw.textLines.mapNotNull { line ->
+                parseSenderAndText(
+                    effectiveText = line,
+                    effectiveTitle = normalizedTitle,
+                    defaultFallbackTitle = defaultFallbackTitle,
+                    isGenericAppTitle = isGenericTitle
+                ).first
+            }.filterNot { isSelfName(it, raw.selfName, raw.extraSelfNames) || isInstagramUserHandle(it, raw) }.distinctBy { it.lowercase() }
+
+            val isMultiChatInboxSummary = (raw.isGroupSummary || isGenericTitle) &&
+                normalizedConv.isNullOrBlank() &&
+                normalizedSub.isNullOrBlank() &&
+                convAtSplit == null &&
+                titleAtSplit == null &&
+                raw.isGroupConversation != true &&
+                distinctLineSenders.size > 1
 
             for ((index, line) in raw.textLines.withIndex()) {
                 val (lineSender, lineText, isGroupMsg) = parseSenderAndText(
@@ -400,9 +868,39 @@ object NotificationParser {
                     isGenericAppTitle = isGenericTitle
                 )
                 val finalSender = lineSender
+                    ?: titleAtSplit?.first
                     ?: (if (!isGenericTitle) normalizedTitle else null)
                     ?: convTitle
-                if (isSelfName(finalSender, raw.selfName)) {
+                if (isSelfName(finalSender, raw.selfName, raw.extraSelfNames) || isInstagramUserHandle(finalSender, raw)) {
+                    continue
+                }
+                // If this was a multi-chat summary without a confirmed group thread title,
+                // keep each sender isolated in their own thread rather than merging distinct senders.
+                var resolvedSender = finalSender
+                var lineConvTitle = if ((rawConvTitle == null || isMultiChatInboxSummary) && lineSender != null) {
+                    lineSender
+                } else {
+                    convTitle
+                }
+                var lineIsGroup = if ((rawConvTitle == null || isMultiChatInboxSummary) && lineSender != null) {
+                    false
+                } else if (raw.isGroupConversation != null) {
+                    raw.isGroupConversation
+                } else if (lineSender != null && lineSender.equals(lineConvTitle, ignoreCase = true) && !hasExplicitGroup) {
+                    false
+                } else {
+                    hasExplicitGroup || isGroupMsg
+                }
+
+                val lineAtSplit = splitSenderAtGroup(resolvedSender)
+                if (lineAtSplit != null) {
+                    resolvedSender = lineAtSplit.first
+                    if (rawConvTitle == null || isMultiChatInboxSummary || lineConvTitle.equals(finalSender, ignoreCase = true)) {
+                        lineConvTitle = lineAtSplit.second
+                    }
+                    lineIsGroup = true
+                }
+                if (isSelfName(resolvedSender, raw.selfName, raw.extraSelfNames)) {
                     continue
                 }
                 val lineTime = raw.postTime - (raw.textLines.size - 1 - index) * 1000L
@@ -410,17 +908,20 @@ object NotificationParser {
                 results.add(
                     createEntity(
                         raw = raw,
-                        conversationTitle = convTitle,
-                        senderName = finalSender,
+                        conversationTitle = lineConvTitle,
+                        senderName = resolvedSender,
                         text = lineText,
                         timestamp = lineTime,
-                        isGroup = isGroup || isGroupMsg,
-                        groupTitle = if (isGroup || isGroupMsg) convTitle else null,
+                        isGroup = lineIsGroup,
+                        groupTitle = if (lineIsGroup) lineConvTitle else null,
                         isMessagingStyle = false
                     )
                 )
             }
-            val filteredResults = results.filterNot { isSelfName(it.senderName, raw.selfName) || isSelfName(it.conversationTitle, raw.selfName) }
+            val filteredResults = results.filterNot {
+                isSelfName(it.senderName, raw.selfName, raw.extraSelfNames) ||
+                    isSelfName(it.conversationTitle, raw.selfName, raw.extraSelfNames)
+            }
             return assignCaptureOccurrences(raw, filteredResults)
         }
 
@@ -430,33 +931,98 @@ object NotificationParser {
             return emptyList()
         }
 
+        val convAtSplit = splitSenderAtGroup(raw.conversationTitle)
+        val titleAtSplit = splitSenderAtGroup(raw.title)
+
         val isInstaTitle = isInstagramUserHandle(raw.title, raw)
         val normalizedTitle = NotificationMessageEntity.normalizeTitle(raw.title)
-        val normalizedConv = NotificationMessageEntity.normalizeTitle(raw.conversationTitle)
-            ?.takeUnless { isSelfName(it, raw.selfName) || isInstagramUserHandle(it, raw) }
-        val normalizedSub = NotificationMessageEntity.normalizeTitle(usableSubText)
-            ?.takeUnless { isSelfName(it, raw.selfName) || isInstagramUserHandle(it, raw) }
         val isGenericApp = isGenericAppTitle(raw.title) || isInstaTitle
-        val isSelf = isSelfName(raw.title, raw.selfName)
+        val isSelf = isSelfName(raw.title, raw.selfName, raw.extraSelfNames)
+        val nonSelfTitle = if (!isGenericApp && !isSelf && !isInstaTitle) normalizedTitle else null
 
-        if (isSelf && !effectiveText.contains(": ")) {
+        val peopleFallbackPeer = raw.extraPeopleNames.lastOrNull {
+            !isSelfName(it, raw.selfName, raw.extraSelfNames) &&
+                !isInstagramUserHandle(it, raw) &&
+                !isGenericAppTitle(it)
+        }
+        val normalizedConv = cleanConversationCandidate(convAtSplit?.second ?: raw.conversationTitle, raw)
+            ?.takeUnless { conv ->
+                raw.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
+                    raw.isGroupConversation != true &&
+                    conv.startsWith("_") &&
+                    ((nonSelfTitle != null && !nonSelfTitle.equals(conv, ignoreCase = true)) ||
+                        (peopleFallbackPeer != null && !peopleFallbackPeer.equals(conv, ignoreCase = true)))
+            }
+        val normalizedSub = cleanConversationCandidate(usableSubText, raw)
+        val igSpaceAction = if (isGenericApp || isSelf || isInstaTitle) {
+            extractInstagramActionSender(raw.packageName, effectiveText, raw)
+        } else null
+
+        if (isSelf && !effectiveText.contains(": ") && igSpaceAction == null && peopleFallbackPeer == null) {
             return emptyList()
         }
 
-        val nonSelfTitle = if (!isGenericApp && !isSelf && !isInstaTitle) normalizedTitle else null
-        val effectiveTitle = normalizedConv ?: normalizedSub ?: nonSelfTitle ?: defaultFallbackTitle
+        val activeAtSplit = convAtSplit ?: titleAtSplit
+        val effectiveTitle = normalizedConv ?: normalizedSub ?: activeAtSplit?.second ?: nonSelfTitle ?: defaultFallbackTitle
 
-        var senderName = nonSelfTitle ?: defaultFallbackTitle
+        var senderName = activeAtSplit?.first ?: nonSelfTitle ?: defaultFallbackTitle
         var convTitle = effectiveTitle
         var messageContent = effectiveText
         var isGroup = false
         var groupTitle: String? = null
 
-        if (normalizedConv != null && normalizedConv.isNotBlank()) {
-            convTitle = normalizedConv
-            groupTitle = normalizedConv
+        if (activeAtSplit != null) {
+            convTitle = normalizedConv ?: activeAtSplit.second
+            groupTitle = convTitle
             isGroup = true
-            senderName = nonSelfTitle ?: "Unknown"
+            senderName = activeAtSplit.first
+            if (isSelfName(senderName, raw.selfName, raw.extraSelfNames)) {
+                return emptyList()
+            }
+            if (effectiveText.contains(": ") && (senderName.equals(convTitle, ignoreCase = true) || isSelfName(senderName, raw.selfName, raw.extraSelfNames))) {
+                val (colonSender, colonText, _) = parseSenderAndText(
+                    effectiveText = effectiveText,
+                    effectiveTitle = convTitle,
+                    defaultFallbackTitle = defaultFallbackTitle,
+                    isGenericAppTitle = false
+                )
+                if (colonSender != null && !isSelfName(colonSender, raw.selfName, raw.extraSelfNames)) {
+                    senderName = colonSender
+                    messageContent = colonText
+                }
+            }
+        } else if (normalizedConv != null && normalizedConv.isNotBlank()) {
+            convTitle = normalizedConv
+            val explicitGroup = raw.isGroupConversation
+            val titleMatchesConv = nonSelfTitle != null && nonSelfTitle.equals(normalizedConv, ignoreCase = true)
+            if (explicitGroup == false || (explicitGroup == null && titleMatchesConv)) {
+                isGroup = false
+                groupTitle = null
+                senderName = nonSelfTitle ?: normalizedConv
+            } else if (explicitGroup == true || (nonSelfTitle != null && !titleMatchesConv)) {
+                isGroup = true
+                groupTitle = normalizedConv
+                if (effectiveText.contains(": ") && (nonSelfTitle == null || titleMatchesConv)) {
+                    val (colonSender, colonText, _) = parseSenderAndText(
+                        effectiveText = effectiveText,
+                        effectiveTitle = nonSelfTitle,
+                        defaultFallbackTitle = defaultFallbackTitle,
+                        isGenericAppTitle = isGenericApp || isSelf || isInstaTitle
+                    )
+                    if (colonSender != null && !isSelfName(colonSender, raw.selfName, raw.extraSelfNames)) {
+                        senderName = colonSender
+                        messageContent = colonText
+                    } else {
+                        senderName = nonSelfTitle ?: normalizedConv
+                    }
+                } else {
+                    senderName = nonSelfTitle ?: normalizedConv
+                }
+            } else {
+                isGroup = false
+                groupTitle = null
+                senderName = normalizedConv
+            }
         } else if (normalizedSub != null && normalizedSub.isNotBlank()) {
             convTitle = normalizedSub
             groupTitle = normalizedSub
@@ -469,18 +1035,55 @@ object NotificationParser {
                 defaultFallbackTitle = defaultFallbackTitle,
                 isGenericAppTitle = isGenericApp || isSelf || isInstaTitle
             )
-            if (colonSender != null) {
-                if (isSelfName(colonSender, raw.selfName)) {
+            val keepExplicitDmText = raw.isGroupConversation == false &&
+                !nonSelfTitle.isNullOrBlank() &&
+                !isGenericApp && !isSelf && !isInstaTitle &&
+                (colonSender == null || !colonSender.equals(nonSelfTitle, ignoreCase = true))
+
+            if (!keepExplicitDmText && colonSender != null && !isInvalidColonSenderCandidate(colonSender)) {
+                if (isSelfName(colonSender, raw.selfName, raw.extraSelfNames)) {
                     return emptyList()
                 }
-                senderName = colonSender
-                messageContent = colonText
+                val senderMatchesTitle = !nonSelfTitle.isNullOrBlank() && colonSender.equals(nonSelfTitle, ignoreCase = true)
+                val isIgSelfPrefixedHeader = raw.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
+                        raw.isGroupConversation != true &&
+                        !nonSelfTitle.isNullOrBlank() &&
+                        nonSelfTitle.startsWith("_") &&
+                        !senderMatchesTitle
                 val isInstaHandle = raw.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
-                        (isInstagramUserHandle(effectiveTitle, raw) || isInstaTitle)
-                convTitle = if (isGenericApp || isSelf || isInstaHandle || isInstaTitle) colonSender else effectiveTitle
-                isGroup = if (isInstaHandle || isInstaTitle) false else isGroupMsg
-                groupTitle = if (isGroup) effectiveTitle else null
+                        (isInstagramUserHandle(effectiveTitle, raw) || isInstaTitle || isIgSelfPrefixedHeader)
+                if (senderMatchesTitle && raw.isGroupConversation != true) {
+                    isGroup = false
+                    groupTitle = null
+                    convTitle = nonSelfTitle!!
+                    senderName = colonSender
+                    messageContent = colonText
+                } else {
+                    senderName = colonSender
+                    messageContent = colonText
+                    convTitle = if (isGenericApp || isSelf || isInstaHandle || isInstaTitle) colonSender else effectiveTitle
+                    isGroup = if (isInstaHandle || isInstaTitle || raw.isGroupConversation == false) false else isGroupMsg
+                    groupTitle = if (isGroup) effectiveTitle else null
+                }
+            } else if (!nonSelfTitle.isNullOrBlank()) {
+                convTitle = nonSelfTitle
+                senderName = nonSelfTitle
+                messageContent = effectiveText
+                isGroup = false
+                groupTitle = null
             }
+        } else if (igSpaceAction != null) {
+            senderName = igSpaceAction.first
+            convTitle = igSpaceAction.first
+            messageContent = igSpaceAction.second
+            isGroup = false
+            groupTitle = null
+        } else if ((isGenericApp || isSelf || isInstaTitle) && !peopleFallbackPeer.isNullOrBlank()) {
+            senderName = peopleFallbackPeer
+            convTitle = peopleFallbackPeer
+            messageContent = effectiveText
+            isGroup = raw.isGroupConversation == true
+            groupTitle = if (isGroup) peopleFallbackPeer else null
         } else if (isGenericApp || isSelf) {
             convTitle = defaultFallbackTitle
             if (isSelf) {
@@ -489,15 +1092,15 @@ object NotificationParser {
         }
 
         // Final guard against conversationTitle or senderName becoming "You" or "Me"
-        if (isSelfName(convTitle, raw.selfName)) {
-            convTitle = if (!isSelfName(senderName, raw.selfName) && senderName.isNotBlank() && senderName != defaultFallbackTitle) {
+        if (isSelfName(convTitle, raw.selfName, raw.extraSelfNames)) {
+            convTitle = if (!isSelfName(senderName, raw.selfName, raw.extraSelfNames) && senderName.isNotBlank() && senderName != defaultFallbackTitle) {
                 senderName
             } else {
                 defaultFallbackTitle
             }
         }
 
-        if (isSelfName(senderName, raw.selfName) || isSelfName(convTitle, raw.selfName)) {
+        if (isSelfName(senderName, raw.selfName, raw.extraSelfNames) || isSelfName(convTitle, raw.selfName, raw.extraSelfNames)) {
             return emptyList()
         }
 
@@ -528,13 +1131,33 @@ object NotificationParser {
             val potentialSender = NotificationMessageEntity.normalizeTitle(effectiveText.substring(0, colonIndex).trim())
             val potentialText = effectiveText.substring(colonIndex + 2).trim()
 
-            if (potentialSender != null && potentialSender.length in 1..40 && !potentialSender.contains("\n")) {
+            if (potentialSender != null &&
+                potentialSender.length in 1..40 &&
+                !potentialSender.contains("\n") &&
+                !isInvalidColonSenderCandidate(potentialSender)
+            ) {
                 val isGroup = !isGenericAppTitle
                 return Triple(potentialSender, potentialText, isGroup)
             }
         }
         val fallbackSender = if (isGenericAppTitle) null else effectiveTitle
         return Triple(fallbackSender, effectiveText.trim(), false)
+    }
+
+    private fun isInvalidColonSenderCandidate(colonSender: String): Boolean {
+        val trimmed = colonSender.trim()
+        if (trimmed.isEmpty()) return true
+        if (NotificationMessageEntity.isReactionSenderCorruption(trimmed)) return true
+        if (trimmed.startsWith("Reacted ", ignoreCase = true) ||
+            trimmed.startsWith("Liked ", ignoreCase = true) ||
+            trimmed.startsWith("Loved ", ignoreCase = true)
+        ) {
+            return true
+        }
+        val lower = trimmed.lowercase()
+        if (lower == "http" || lower == "https" || lower == "ftp") return true
+        if (trimmed.matches(Regex("^\\d{1,2}$"))) return true
+        return false
     }
 
     private fun isGenericAppTitle(title: String?): Boolean {
@@ -548,21 +1171,25 @@ object NotificationParser {
 
     const val SELF_SENDER = "You"
 
-    fun isSelfName(name: String?, selfName: String? = null): Boolean {
+    fun isSelfName(
+        name: String?,
+        selfName: String? = null,
+        extraSelfNames: Set<String> = emptySet()
+    ): Boolean {
         if (name.isNullOrBlank()) return false
         val trimmed = name.trim()
         return trimmed.equals(SELF_SENDER, ignoreCase = true) ||
                 trimmed.equals("Me", ignoreCase = true) ||
                 trimmed.equals("Sent by you", ignoreCase = true) ||
-                (!selfName.isNullOrBlank() && trimmed.equals(selfName.trim(), ignoreCase = true))
+                (!selfName.isNullOrBlank() && trimmed.equals(selfName.trim(), ignoreCase = true)) ||
+                extraSelfNames.any { it.isNotBlank() && trimmed.equals(it.trim(), ignoreCase = true) }
     }
 
     fun isInstagramUserHandle(name: String?, raw: RawNotificationData): Boolean {
         if (name.isNullOrBlank() || raw.packageName != NotificationMessageEntity.PKG_INSTAGRAM) return false
         val trimmed = name.trim()
-        return isSelfName(trimmed, raw.selfName) ||
-                (!raw.subText.isNullOrBlank() && trimmed.equals(raw.subText.trim(), ignoreCase = true)) ||
-                (trimmed.startsWith("_") && !trimmed.contains(" "))
+        return isSelfName(trimmed, raw.selfName, raw.extraSelfNames) ||
+                (!raw.subText.isNullOrBlank() && trimmed.equals(raw.subText.trim(), ignoreCase = true))
     }
 
     // Titles of Instagram / WhatsApp system notifications that are not chats.
@@ -600,7 +1227,8 @@ object NotificationParser {
         packageName: String,
         notification: Notification,
         title: String?,
-        text: String?
+        text: String?,
+        hasStructuredMessages: Boolean = false
     ): Boolean {
         val extras = notification.extras
         val category = notification.category
@@ -620,6 +1248,10 @@ object NotificationParser {
         val indeterminate = extras?.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false) ?: false
         if (progressMax > 0 || indeterminate) return true
 
+        // When Android already extracted structured MessagingStyle chat items, do not discard
+        // the entire notification if a chat text/title contains words like "sharing" or "whatsapp web".
+        if (hasStructuredMessages) return false
+
         val subText = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()
         val bigText = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
 
@@ -637,20 +1269,74 @@ object NotificationParser {
         return false
     }
 
+    private val IG_ACTION_SENDER_REGEX = Regex(
+        "^([A-Za-z0-9._]{2,35})\\s+((?:sent you|sent a|sent an|shared a|shared an|reacted\\b|liked a|loved a|replied to).*)$",
+        RegexOption.IGNORE_CASE
+    )
+    private val IG_ACTION_NON_SENDERS = setOf(
+        "sent", "shared", "reacted", "liked", "loved", "replied", "someone", "they", "you", "me", "a", "an", "the"
+    )
+
+    private fun extractInstagramActionSender(
+        packageName: String,
+        effectiveText: String,
+        raw: RawNotificationData
+    ): Pair<String, String>? {
+        if (packageName != NotificationMessageEntity.PKG_INSTAGRAM) return null
+        if (effectiveText.contains(": ")) return null
+        val match = IG_ACTION_SENDER_REGEX.find(effectiveText.trim()) ?: return null
+        val candidate = NotificationMessageEntity.normalizeTitle(match.groupValues[1]) ?: return null
+        val actionBody = match.groupValues[2].trim().ifBlank { return null }
+        if (candidate.lowercase() in IG_ACTION_NON_SENDERS) return null
+        if (isSelfName(candidate, raw.selfName, raw.extraSelfNames) || isInstagramUserHandle(candidate, raw)) return null
+        return candidate to actionBody.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+    }
+
+    private fun cleanConversationCandidate(rawText: String?, raw: RawNotificationData): String? {
+        val normalized = NotificationMessageEntity.normalizeTitle(rawText) ?: return null
+        if (isSelfName(normalized, raw.selfName, raw.extraSelfNames) ||
+            isInstagramUserHandle(normalized, raw) ||
+            isGenericAppTitle(normalized) ||
+            NotificationMessageEntity.isGenericConversationTitle(normalized) ||
+            isSummaryText(normalized)
+        ) {
+            return null
+        }
+        return normalized
+    }
+
+    /**
+     * Parses Android WhatsApp group notification headers formatted as `"Sender @ Group Name"`.
+     * Requires space-around-at (`" @ "`) and ignores email-style or generic app strings.
+     */
+    fun splitSenderAtGroup(rawValue: String?): Pair<String, String>? {
+        if (rawValue.isNullOrBlank()) return null
+        val cleaned = NotificationMessageEntity.normalizeTitle(rawValue) ?: return null
+        if (!cleaned.contains(" @ ")) return null
+        val sender = NotificationMessageEntity.normalizeTitle(cleaned.substringBeforeLast(" @ ").trim()) ?: return null
+        val group = NotificationMessageEntity.normalizeTitle(cleaned.substringAfterLast(" @ ").trim()) ?: return null
+        if (sender.isBlank() || group.isBlank()) return null
+        if (sender.contains("@") || group.contains("://")) return null
+        if (isGenericAppTitle(group) || NotificationMessageEntity.isGenericConversationTitle(group)) return null
+        return sender to group
+    }
+
     fun isSummaryText(text: String?): Boolean {
         if (text.isNullOrBlank()) return false
         val trimmed = text.trim()
         return trimmed.matches(Regex("\\d+\\s+new messages.*", RegexOption.IGNORE_CASE)) ||
                 trimmed.matches(Regex("\\d+\\s+messages.*", RegexOption.IGNORE_CASE)) ||
                 trimmed.matches(Regex("\\d+\\s+new notifications?.*", RegexOption.IGNORE_CASE)) ||
-                trimmed.matches(Regex("\\d+\\s+notifications?.*", RegexOption.IGNORE_CASE))
+                trimmed.matches(Regex("\\d+\\s+notifications?.*", RegexOption.IGNORE_CASE)) ||
+                trimmed.matches(Regex("^\\d+\\s+(?:active\\s+)?(?:chats?|conversations?)$", RegexOption.IGNORE_CASE))
     }
 
     internal fun shouldIgnoreExplicitGroupSummary(
         isExplicitSummary: Boolean,
         messagingMessages: List<ParsedMessagingMessage>,
-        parsedLines: List<String> = emptyList()
-    ): Boolean = isExplicitSummary && messagingMessages.isEmpty() && parsedLines.isEmpty()
+        parsedLines: List<String> = emptyList(),
+        hasSingleFallbackText: Boolean = false
+    ): Boolean = isExplicitSummary && messagingMessages.isEmpty() && parsedLines.isEmpty() && !hasSingleFallbackText
 
     private fun createEntity(
         raw: RawNotificationData,
@@ -669,6 +1355,12 @@ object NotificationParser {
         val isHidden = isPreviewHidden(cleanText)
         val status = determineStatus(cleanText, isHidden)
         val mediaHint = detectMediaTypeHint(cleanText)
+        val isViewOnce = isViewOnceText(cleanText)
+        val conversationId = NotificationMessageEntity.generateConversationId(
+            packageName = raw.packageName,
+            isGroup = isGroup,
+            conversationTitle = cleanConv
+        )
         val fingerprint = NotificationMessageEntity.generateFingerprint(
             packageName = raw.packageName,
             conversationTitle = cleanConv,
@@ -711,7 +1403,9 @@ object NotificationParser {
                 notificationId = raw.notificationId,
                 notificationTag = raw.notificationTag,
                 postTimeMillis = raw.postTime
-            )
+            ),
+            conversationId = conversationId,
+            isViewOnce = isViewOnce
         )
     }
 
@@ -792,6 +1486,28 @@ object NotificationParser {
             lower.contains("sticker") || lower.contains("gif") -> NotificationMessageEntity.MEDIA_HINT_STICKER
             else -> NotificationMessageEntity.MEDIA_HINT_NONE
         }
+    }
+
+    fun isExplicitViewOnceMarker(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val lower = trimmed.lowercase()
+        return trimmed.contains("①") ||
+            trimmed.contains("\u2460") ||
+            trimmed.contains("1️⃣") ||
+            lower.contains("view once") ||
+            lower.contains("opened a photo") ||
+            lower.contains("opened a video")
+    }
+
+    fun isViewOnceText(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        if (isExplicitViewOnceMarker(trimmed)) return true
+        return trimmed.equals("Photo", ignoreCase = true) ||
+            trimmed.equals("📷 Photo", ignoreCase = true) ||
+            trimmed.equals("Video", ignoreCase = true) ||
+            trimmed.equals("🎥 Video", ignoreCase = true)
     }
 
     fun isReactionOrEmoji(text: String): Boolean {

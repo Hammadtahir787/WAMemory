@@ -3,8 +3,13 @@ package com.wamemory.app.ui.navigation
 sealed class Screen(val route: String) {
     object Dashboard : Screen("dashboard")
     object Conversations : Screen("conversations")
-    object ConversationDetail : Screen("conversation_detail/{conversationTitle}?packageName={packageName}&messageId={messageId}") {
-        fun createRoute(conversationTitle: String, packageName: String? = null, messageId: Long? = null): String {
+    object ConversationDetail : Screen("conversation_detail/{conversationTitle}?packageName={packageName}&messageId={messageId}&conversationId={conversationId}") {
+        fun createRoute(
+            conversationTitle: String,
+            packageName: String? = null,
+            messageId: Long? = null,
+            conversationId: String? = null
+        ): String {
             val encoded = try {
                 java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(conversationTitle.toByteArray(Charsets.UTF_8))
             } catch (_: Throwable) {
@@ -30,7 +35,16 @@ sealed class Screen(val route: String) {
                 "messageId=$messageId"
             } else null
 
-            val queryParams = listOfNotNull(pkgParam, msgParam).joinToString("&")
+            val convIdParam = if (!conversationId.isNullOrBlank()) {
+                val encodedConvId = try {
+                    java.net.URLEncoder.encode(conversationId, "UTF-8")
+                } catch (_: Throwable) {
+                    conversationId
+                }
+                "conversationId=$encodedConvId"
+            } else null
+
+            val queryParams = listOfNotNull(pkgParam, msgParam, convIdParam).joinToString("&")
             return if (queryParams.isNotEmpty()) {
                 "conversation_detail/$encoded?$queryParams"
             } else {
@@ -72,6 +86,15 @@ sealed class Screen(val route: String) {
             if (param.isNullOrBlank() || param == "{messageId}") return null
             return param.toLongOrNull()
         }
+
+        fun decodeConversationId(param: String?): String {
+            if (param.isNullOrBlank() || param == "{conversationId}") return ""
+            return try {
+                java.net.URLDecoder.decode(param, "UTF-8")
+            } catch (_: Throwable) {
+                param
+            }
+        }
     }
     object MediaGallery : Screen("media_gallery")
     object ImageViewer : Screen("image_viewer/{mediaId}?filePath={filePath}") {
@@ -102,4 +125,6 @@ sealed class Screen(val route: String) {
     object Onboarding : Screen("onboarding")
     object Troubleshooting : Screen("troubleshooting")
     object Vault : Screen("vault")
+    object SmartVault : Screen("smart_vault")
+    object KeepForeverVault : Screen("keep_forever_vault")
 }

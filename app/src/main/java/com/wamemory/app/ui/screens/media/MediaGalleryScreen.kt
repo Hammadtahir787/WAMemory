@@ -25,14 +25,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
+import androidx.paging.LoadState
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.compose.itemKey
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +43,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -53,27 +57,35 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.filled.PermMedia
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -81,6 +93,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -104,11 +117,11 @@ import com.wamemory.app.ui.theme.TealAccent
 import com.wamemory.app.ui.theme.TextMuted
 import com.wamemory.app.ui.theme.TextPrimary
 import com.wamemory.app.ui.theme.TextSecondary
+import com.wamemory.app.ui.theme.WhatsAppGreen
+import com.wamemory.app.util.DateFormatters
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaGalleryScreen(
     viewModel: MediaViewModel,
@@ -118,8 +131,14 @@ fun MediaGalleryScreen(
 ) {
     val context = LocalContext.current
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
-    val mediaList by viewModel.mediaList.collectAsStateWithLifecycle()
+    val pagedMedia = viewModel.pagedMedia.collectAsLazyPagingItems()
     val storageSummary by viewModel.storageSummary.collectAsStateWithLifecycle()
+    val vaultBreakdown by viewModel.vaultStorageBreakdown.collectAsStateWithLifecycle()
+    val isMediaEmpty by remember {
+        derivedStateOf {
+            pagedMedia.itemCount == 0 && pagedMedia.loadState.refresh !is LoadState.Loading
+        }
+    }
     val folderSubscriptions by viewModel.folderSubscriptions.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
     val scanFeedbackMessage by viewModel.scanFeedbackMessage.collectAsStateWithLifecycle()
@@ -135,6 +154,9 @@ fun MediaGalleryScreen(
     var showSortMenu by remember { mutableStateOf(false) }
     var showFoldersDialog by remember { mutableStateOf(false) }
     var showBatchDeleteDialog by remember { mutableStateOf(false) }
+    var showCleanupSheet by remember { mutableStateOf(false) }
+    val cleanupData by viewModel.cleanupData.collectAsStateWithLifecycle()
+    val isLoadingCleanup by viewModel.isLoadingCleanup.collectAsStateWithLifecycle()
 
     BackHandler(enabled = isSelectionMode) {
         viewModel.exitSelectionMode()
@@ -163,11 +185,16 @@ fun MediaGalleryScreen(
     )
 
     val tabs = listOf(
-        TabItem("ALL", "All", Icons.Default.PermMedia, storageSummary?.totalFiles ?: mediaList.size),
+        TabItem("ALL", "All", Icons.Default.PermMedia, storageSummary?.totalFiles ?: pagedMedia.itemCount),
+        TabItem("VAULT", "Vault", Icons.Default.Lock, vaultBreakdown.vaultCount),
         TabItem(MediaFileEntity.TYPE_IMAGE, "Photos", Icons.Default.Image, storageSummary?.imageCount ?: 0),
         TabItem(MediaFileEntity.TYPE_VIDEO, "Videos", Icons.Default.Videocam, storageSummary?.videoCount ?: 0),
         TabItem(MediaFileEntity.TYPE_AUDIO, "Voice Notes", Icons.Default.Mic, storageSummary?.audioCount ?: 0),
-        TabItem(MediaFileEntity.TYPE_DOCUMENT, "Docs", Icons.Default.Description, storageSummary?.docCount ?: 0)
+        TabItem(MediaFileEntity.TYPE_DOCUMENT, "Docs", Icons.Default.Description, storageSummary?.docCount ?: 0),
+        TabItem("AI_RECEIPT", "Receipts", Icons.Default.AutoAwesome, 0),
+        TabItem("AI_NOTES", "Notes & Docs", Icons.Default.AutoAwesome, 0),
+        TabItem("AI_SCREENSHOT", "Screenshots", Icons.Default.AutoAwesome, 0),
+        TabItem("AI_TEXT", "Text Found (OCR)", Icons.Default.AutoAwesome, 0)
     )
 
     Column(
@@ -202,7 +229,7 @@ fun MediaGalleryScreen(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    val allCurrentIds = mediaList.map { it.id }
+                    val allCurrentIds = pagedMedia.itemSnapshotList.items.map { it.id }
                     val areAllSelected = allCurrentIds.isNotEmpty() && selectedMediaIds.size >= allCurrentIds.size
                     TextButton(
                         onClick = {
@@ -238,129 +265,236 @@ fun MediaGalleryScreen(
                 }
             }
         } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Media Archive",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary
-                    )
-                    val totalBytes = storageSummary?.totalSizeBytes ?: 0L
-                    Text(
-                        text = "${storageSummary?.totalFiles ?: mediaList.size} files preserved · ${formatBytes(totalBytes)}",
-                        fontSize = 11.sp,
-                        color = TextSecondary
-                    )
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Top Header Bar: generous room for title + subtitle on narrow mobile screens
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = "Media Archive",
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val totalBytes = storageSummary?.totalSizeBytes ?: 0L
+                        Text(
+                            text = "${storageSummary?.totalFiles ?: pagedMedia.itemCount} files preserved · ${formatBytes(totalBytes)}",
+                            fontSize = 11.5.sp,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // Search toggle button
+                        IconButton(
+                            onClick = {
+                                isSearchExpanded = !isSearchExpanded
+                                if (!isSearchExpanded) viewModel.setSearchQuery("")
+                            },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isSearchExpanded) Icons.Default.Close else Icons.Default.Search,
+                                contentDescription = "Search",
+                                tint = if (isSearchExpanded || searchQuery.isNotEmpty()) TealAccent else TextSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        // Refresh / Scan Button
+                        if (isScanning) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = TealAccent,
+                                    strokeWidth = 2.dp
+                                )
+                            }
+                        } else {
+                            IconButton(
+                                onClick = { viewModel.scanNow() },
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Scan Media Now",
+                                    tint = TealAccent,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    // Multi-select mode trigger
-                    IconButton(onClick = { viewModel.enterSelectionMode() }) {
+                // Compact Utility Bar: Clean, Select, Sort, Folders (scrollable on narrow phones, zero text wrapping)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Duplicates & Blur Cleanup pill trigger
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(TealAccent.copy(alpha = 0.16f), WhatsAppGreen.copy(alpha = 0.08f))
+                                )
+                            )
+                            .border(0.75.dp, TealAccent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .clickable {
+                                showCleanupSheet = true
+                                viewModel.loadCleanupCandidates()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = "Duplicates & Blur Cleanup",
+                            tint = TealAccent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Clean",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TealAccent,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+
+                    // Multi-select pill
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CharcoalSurface)
+                            .border(0.75.dp, CharcoalBorder, RoundedCornerShape(10.dp))
+                            .clickable { viewModel.enterSelectionMode() }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Checklist,
                             contentDescription = "Select Media",
-                            tint = TealAccent
+                            tint = TealAccent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Select",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
 
-                    // Search toggle button
-                    IconButton(onClick = {
-                        isSearchExpanded = !isSearchExpanded
-                        if (!isSearchExpanded) viewModel.setSearchQuery("")
-                    }) {
-                        Icon(
-                            imageVector = if (isSearchExpanded) Icons.Default.Close else Icons.Default.Search,
-                            contentDescription = "Search",
-                            tint = if (isSearchExpanded || searchQuery.isNotEmpty()) TealAccent else TextSecondary
-                        )
-                    }
-
-                // Sort Order Dropdown
-                Box {
-                    IconButton(onClick = { showSortMenu = true }) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Sort,
-                            contentDescription = "Sort",
-                            tint = TealAccent
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = showSortMenu,
-                        onDismissRequest = { showSortMenu = false },
-                        modifier = Modifier.background(CharcoalSurface)
-                    ) {
-                        MediaSortOrder.values().forEach { order ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = order.displayName,
-                                        color = if (sortOrder == order) TealAccent else TextPrimary,
-                                        fontWeight = if (sortOrder == order) FontWeight.Bold else FontWeight.Normal,
-                                        fontSize = 13.sp
-                                    )
-                                },
-                                onClick = {
-                                    viewModel.setSortOrder(order)
-                                    showSortMenu = false
-                                }
+                    // Sort Order pill + Dropdown
+                    Box {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(CharcoalSurface)
+                                .border(0.75.dp, CharcoalBorder, RoundedCornerShape(10.dp))
+                                .clickable { showSortMenu = true }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Sort,
+                                contentDescription = "Sort",
+                                tint = TealAccent,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = sortOrder.displayName,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
+                        DropdownMenu(
+                            expanded = showSortMenu,
+                            onDismissRequest = { showSortMenu = false },
+                            modifier = Modifier.background(CharcoalSurface)
+                        ) {
+                            MediaSortOrder.values().forEach { order ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = order.displayName,
+                                            color = if (sortOrder == order) TealAccent else TextPrimary,
+                                            fontWeight = if (sortOrder == order) FontWeight.Bold else FontWeight.Normal,
+                                            fontSize = 13.sp
+                                        )
+                                    },
+                                    onClick = {
+                                        viewModel.setSortOrder(order)
+                                        showSortMenu = false
+                                    }
+                                )
+                            }
+                        }
                     }
-                }
 
-                // Folder subscriptions manager button
-                IconButton(onClick = { showFoldersDialog = true }) {
-                    Box {
+                    // Folder subscriptions pill
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CharcoalSurface)
+                            .border(
+                                0.75.dp,
+                                if (folderSubscriptions.isNotEmpty()) TealAccent.copy(alpha = 0.4f) else CharcoalBorder,
+                                RoundedCornerShape(10.dp)
+                            )
+                            .clickable { showFoldersDialog = true }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Folder,
                             contentDescription = "Connected Folders",
-                            tint = if (folderSubscriptions.isNotEmpty()) TealAccent else TextMuted
+                            tint = if (folderSubscriptions.isNotEmpty()) TealAccent else TextMuted,
+                            modifier = Modifier.size(14.dp)
                         )
-                        if (folderSubscriptions.isNotEmpty()) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(TealAccent)
-                            )
-                        }
-                    }
-                }
-
-                // Refresh / Scan Button
-                if (isScanning) {
-                    Box(
-                        modifier = Modifier
-                            .padding(8.dp)
-                            .size(24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            color = TealAccent,
-                            strokeWidth = 2.dp
-                        )
-                    }
-                } else {
-                    IconButton(onClick = { viewModel.scanNow() }) {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = "Scan Media Now",
-                            tint = TealAccent
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (folderSubscriptions.isNotEmpty()) "Folders (${folderSubscriptions.size})" else "Folders",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (folderSubscriptions.isNotEmpty()) TealAccent else TextSecondary,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
             }
         }
-    }
 
         // Expandable Search Bar
         AnimatedVisibility(
@@ -376,7 +510,7 @@ fun MediaGalleryScreen(
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { viewModel.setSearchQuery(it) },
-                    placeholder = { Text("Search by filename or path...", fontSize = 13.sp, color = TextMuted) },
+                    placeholder = { Text("Search name, path, OCR text, or AI tags...", fontSize = 13.sp, color = TextMuted) },
                     singleLine = true,
                     leadingIcon = {
                         Icon(Icons.Default.Search, contentDescription = null, tint = TealAccent, modifier = Modifier.size(18.dp))
@@ -560,7 +694,7 @@ fun MediaGalleryScreen(
         Spacer(modifier = Modifier.height(4.dp))
 
         // Content Area
-        if (mediaList.isEmpty()) {
+        if (isMediaEmpty) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -633,7 +767,11 @@ fun MediaGalleryScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(mediaList, key = { it.id }) { item ->
+                        items(
+                            count = pagedMedia.itemCount,
+                            key = pagedMedia.itemKey { it.id }
+                        ) { index ->
+                            val item = pagedMedia[index] ?: return@items
                             Box {
                                 VoiceNotePlayer(
                                     media = item,
@@ -666,7 +804,11 @@ fun MediaGalleryScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(mediaList, key = { it.id }) { item ->
+                        items(
+                            count = pagedMedia.itemCount,
+                            key = pagedMedia.itemKey { it.id }
+                        ) { index ->
+                            val item = pagedMedia[index] ?: return@items
                             val ext = item.fileName.substringAfterLast('.', "").uppercase()
                             Box(
                                 modifier = Modifier
@@ -749,7 +891,11 @@ fun MediaGalleryScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(mediaList, key = { it.id }) { item ->
+                        items(
+                            count = pagedMedia.itemCount,
+                            key = pagedMedia.itemKey { it.id }
+                        ) { index ->
+                            val item = pagedMedia[index] ?: return@items
                             val isSelected = item.id in selectedMediaIds
                             MediaGridItem(
                                 media = item,
@@ -846,13 +992,84 @@ fun MediaGalleryScreen(
                     DetailRow(label = "Archived Date", value = formatDate(detailItem.dateAddedMillis))
                     DetailRow(
                         label = "Preservation",
-                        value = if (detailItem.isArchivedToPrivate) "Preserved in Private Storage" else "Referenced in Media Folder"
+                        value = when {
+                            detailItem.isProtected -> "Keep Forever Vault (Protected)"
+                            detailItem.isArchivedToPrivate -> "Preserved in Private Storage"
+                            else -> "Referenced in Media Folder"
+                        }
                     )
                     if (!detailItem.checksumSha256.isNullOrBlank()) {
                         DetailRow(label = "SHA-256", value = detailItem.checksumSha256.take(16) + "...")
                     }
+                    if (!detailItem.aiTags.isNullOrBlank()) {
+                        DetailRow(label = "AI Tags", value = detailItem.aiTags)
+                    }
+                    if (!detailItem.ocrText.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(CharcoalSurfaceVariant)
+                                .padding(10.dp)
+                        ) {
+                            Column {
+                                Text(
+                                    text = "Extracted Text (Offline OCR)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TealAccent
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = detailItem.ocrText.take(360),
+                                    fontSize = 11.5.sp,
+                                    color = TextPrimary,
+                                    lineHeight = 16.sp
+                                )
+                            }
+                        }
+                    }
 
                     Spacer(modifier = Modifier.height(6.dp))
+
+                    // Prominent Keep Forever (Vault) protection toggle button
+                    Button(
+                        onClick = {
+                            val targetProtect = !detailItem.isProtected
+                            viewModel.toggleMediaProtected(detailItem.id, targetProtect) { updated ->
+                                Toast.makeText(
+                                    context,
+                                    if (targetProtect) "Moved & locked in Keep Forever Vault" else "Removed from Keep Forever Vault",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (detailItem.isProtected) {
+                                TealAccent.copy(alpha = 0.22f)
+                            } else {
+                                CharcoalSurfaceVariant
+                            }
+                        ),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = if (detailItem.isProtected) Icons.Default.Lock else Icons.Outlined.LockOpen,
+                            contentDescription = null,
+                            tint = TealAccent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (detailItem.isProtected) "Protected in Vault (Tap to Unlock)" else "Keep Forever (Protect in Vault)",
+                            color = if (detailItem.isProtected) TealAccent else TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1076,6 +1293,227 @@ fun MediaGalleryScreen(
             shape = RoundedCornerShape(14.dp)
         )
     }
+
+    if (showCleanupSheet) {
+        var selectedCleanupIds by remember(cleanupData) { mutableStateOf<Set<Long>>(emptySet()) }
+        ModalBottomSheet(
+            onDismissRequest = { showCleanupSheet = false },
+            containerColor = CharcoalSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "Duplicates & Blur Cleanup",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "${cleanupData.duplicateGroups.size} duplicate group(s) • ${cleanupData.blurryImages.size} blurry shot(s)",
+                            fontSize = 11.sp,
+                            color = TextMuted
+                        )
+                    }
+                    if (cleanupData.duplicateGroups.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                val extraDupIds = cleanupData.duplicateGroups.flatMap { group ->
+                                    group.drop(1).map { it.id }
+                                }.toSet()
+                                selectedCleanupIds = selectedCleanupIds + extraDupIds
+                            }
+                        ) {
+                            Text("Select Extras", fontSize = 12.sp, color = TealAccent)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (isLoadingCleanup) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 28.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = TealAccent, modifier = Modifier.size(28.dp))
+                    }
+                } else if (cleanupData.duplicateGroups.isEmpty() && cleanupData.blurryImages.isEmpty()) {
+                    Text(
+                        text = "No near-duplicate images (dHash <= 6) or blurry shots found among indexed photos yet.",
+                        fontSize = 13.sp,
+                        color = TextMuted,
+                        modifier = Modifier.padding(vertical = 20.dp)
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (cleanupData.duplicateGroups.isNotEmpty()) {
+                            Text(
+                                text = "Near-Duplicate Groups",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TealAccent
+                            )
+                            cleanupData.duplicateGroups.forEachIndexed { grpIdx, group ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(CharcoalDarkest)
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Group ${grpIdx + 1} (${group.size} similar photos)",
+                                        fontSize = 11.sp,
+                                        color = TextSecondary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    group.forEach { item ->
+                                        val isChecked = item.id in selectedCleanupIds
+                                        CleanupMediaRow(
+                                            media = item,
+                                            subtitle = formatBytes(item.fileSizeBytes),
+                                            checked = isChecked,
+                                            onToggle = {
+                                                selectedCleanupIds = if (isChecked) {
+                                                    selectedCleanupIds - item.id
+                                                } else {
+                                                    selectedCleanupIds + item.id
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (cleanupData.blurryImages.isNotEmpty()) {
+                            Text(
+                                text = "Low-Focus / Blurry Shots",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = StatusDeletedNotice
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(CharcoalDarkest)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                cleanupData.blurryImages.take(30).forEach { item ->
+                                    val isChecked = item.id in selectedCleanupIds
+                                    val blurVal = item.blurScore?.toInt() ?: 0
+                                    CleanupMediaRow(
+                                        media = item,
+                                        subtitle = "Blur score: $blurVal • ${formatBytes(item.fileSizeBytes)}",
+                                        checked = isChecked,
+                                        onToggle = {
+                                            selectedCleanupIds = if (isChecked) {
+                                                selectedCleanupIds - item.id
+                                            } else {
+                                                selectedCleanupIds + item.id
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = {
+                            val toDelete = selectedCleanupIds.toList()
+                            viewModel.deleteCleanupBatch(toDelete)
+                            selectedCleanupIds = emptySet()
+                            Toast.makeText(context, "Deleted ${toDelete.size} item(s)", Toast.LENGTH_SHORT).show()
+                        },
+                        enabled = selectedCleanupIds.isNotEmpty(),
+                        colors = ButtonDefaults.buttonColors(containerColor = StatusDeletedNotice),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (selectedCleanupIds.isEmpty()) "Select items to delete" else "Delete Selected (${selectedCleanupIds.size})",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CleanupMediaRow(
+    media: MediaFileEntity,
+    subtitle: String,
+    checked: Boolean,
+    onToggle: () -> Unit
+) {
+    val thumbModel = remember(media.privateStoragePath, media.uriString) {
+        media.privateStoragePath?.let { File(it) }?.takeIf { it.exists() } ?: media.uriString
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onToggle),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = { onToggle() },
+            colors = CheckboxDefaults.colors(checkedColor = TealAccent, uncheckedColor = TextMuted)
+        )
+        coil.compose.AsyncImage(
+            model = thumbModel,
+            contentDescription = media.fileName,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(CharcoalSurfaceVariant)
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = media.fileName,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                fontSize = 10.5.sp,
+                color = TextMuted
+            )
+        }
+    }
 }
 
 @Composable
@@ -1091,7 +1529,7 @@ private fun DetailRow(label: String, value: String) {
 
 private fun formatDate(millis: Long): String {
     if (millis <= 0L) return "Unknown"
-    return SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.getDefault()).format(Date(millis))
+    return DateFormatters.formatFullDateTime(millis)
 }
 
 private fun openDocumentExternally(context: Context, media: MediaFileEntity) {

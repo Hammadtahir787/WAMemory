@@ -12,7 +12,17 @@ import androidx.room.PrimaryKey
     indices = [
         Index(value = ["checksumSha256"], unique = true),
         Index(value = ["mediaType"]),
-        Index(value = ["dateAddedMillis"])
+        Index(value = ["dateAddedMillis"]),
+        Index(value = ["uriString"]),
+        Index(value = ["uriString", "dateAddedMillis", "fileSizeBytes"]),
+        Index(value = ["fileName", "fileSizeBytes", "dateAddedMillis"]),
+        Index(value = ["mediaType", "dateAddedMillis"]),
+        Index(value = ["conversationId"]),
+        Index(value = ["aiAnalyzedAtMillis"]),
+        Index(value = ["perceptualHash"]),
+        Index(value = ["blurScore"]),
+        Index(value = ["isProtected"]),
+        Index(value = ["isProtected", "protectedAt"])
     ]
 )
 data class MediaFileEntity(
@@ -29,7 +39,15 @@ data class MediaFileEntity(
     val privateStoragePath: String? = null,
     val checksumSha256: String,
     val associatedConversation: String? = null,
-    val indexedAtMillis: Long = System.currentTimeMillis()
+    val indexedAtMillis: Long = System.currentTimeMillis(),
+    val conversationId: String? = null,
+    val ocrText: String? = null,
+    val aiTags: String? = null,
+    val aiAnalyzedAtMillis: Long? = null,
+    val perceptualHash: Long? = null,
+    val blurScore: Float? = null,
+    val isProtected: Boolean = false,
+    val protectedAt: Long? = null
 ) {
     companion object {
         const val TYPE_IMAGE = "IMAGE"

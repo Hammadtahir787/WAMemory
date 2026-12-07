@@ -28,18 +28,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.paging.LoadState
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.compose.itemKey
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Forum
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
@@ -54,10 +58,10 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,6 +79,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -82,6 +87,8 @@ import com.wamemory.app.data.local.dao.ConversationSummary
 import com.wamemory.app.data.local.entity.NotificationMessageEntity
 import com.wamemory.app.ui.components.ConversationItem
 import com.wamemory.app.ui.components.PlatformBadge
+import com.wamemory.app.ui.theme.AiBlue
+import com.wamemory.app.ui.theme.AiTeal
 import com.wamemory.app.ui.theme.CharcoalBorder
 import com.wamemory.app.ui.theme.CharcoalDarkest
 import com.wamemory.app.ui.theme.CharcoalSurface
@@ -94,93 +101,39 @@ import com.wamemory.app.ui.theme.TextPrimary
 import com.wamemory.app.ui.theme.TextSecondary
 import com.wamemory.app.ui.theme.WhatsAppBusinessTeal
 import com.wamemory.app.ui.theme.WhatsAppGreen
-import java.util.Calendar
+import com.wamemory.app.util.DateFormatters
 
 @Composable
 fun ConversationListScreen(
     viewModel: MessagesViewModel,
-    onNavigateToConversation: (String, String?) -> Unit,
+    onNavigateToConversation: (String, String?, String) -> Unit,
     onNavigateToSearch: () -> Unit,
     onNavigateToBookmarks: () -> Unit = {},
+    onNavigateToSmartVault: () -> Unit = {},
+    onNavigateToKeepForeverVault: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val conversations by viewModel.conversations.collectAsStateWithLifecycle()
+    val pagedConversations = viewModel.pagedConversations.collectAsLazyPagingItems()
+    val filterCounts by viewModel.filterCounts.collectAsStateWithLifecycle()
+    val selectedFilter by viewModel.chatFilterMode.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.chatSearchQuery.collectAsStateWithLifecycle()
     val pinnedConversationKeys by viewModel.pinnedConversationKeys.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val totalUnreadCount = remember(conversations) { conversations.sumOf { it.unreadCount } }
+    val totalUnreadCount = filterCounts.totalUnread
     var conversationForPinAction by remember { mutableStateOf<ConversationSummary?>(null) }
-
-    // Persistent 1-tap filter: All | WhatsApp | Instagram | Business
-    var selectedFilter by rememberSaveable { mutableStateOf("ALL") }
-    var searchQuery by rememberSaveable { mutableStateOf("") }
 
     val focusManager = LocalFocusManager.current
     val searchInteractionSource = remember { MutableInteractionSource() }
     val isSearchFocused by searchInteractionSource.collectIsFocusedAsState()
 
     val conversationListState = rememberLazyListState()
-
-    // Fast memory filtering for instant search and platform switching
-    val filteredList = remember(conversations, selectedFilter, searchQuery) {
-        conversations.filter { conv ->
-            val matchesFilter = when (selectedFilter) {
-                "WHATSAPP" -> conv.packageName == NotificationMessageEntity.PKG_WHATSAPP
-                "INSTAGRAM" -> conv.packageName == NotificationMessageEntity.PKG_INSTAGRAM
-                "WA_BUSINESS" -> conv.packageName == NotificationMessageEntity.PKG_WHATSAPP_BUSINESS
-                "DELETED" -> conv.hasDeletedMessages
-                "EDITED" -> conv.hasEditedMessages
-                else -> true
-            }
-            val matchesQuery = searchQuery.isBlank() ||
-                conv.conversationTitle.contains(searchQuery, ignoreCase = true) ||
-                conv.latestMessageText.contains(searchQuery, ignoreCase = true)
-
-            matchesFilter && matchesQuery
+    val totalMessagesCount = filterCounts.totalMessages
+    val isPagedListEmpty by remember {
+        derivedStateOf {
+            pagedConversations.itemCount == 0 &&
+                pagedConversations.loadState.refresh !is LoadState.Loading
         }
     }
-
-    // Grouping by date headers: Today, Yesterday, Earlier
-    val groupedConversations = remember(filteredList) {
-        val todayList = mutableListOf<ConversationSummary>()
-        val yesterdayList = mutableListOf<ConversationSummary>()
-        val earlierList = mutableListOf<ConversationSummary>()
-
-        val now = Calendar.getInstance()
-        val itemCal = Calendar.getInstance()
-
-        filteredList.forEach { conv ->
-            itemCal.timeInMillis = conv.latestTimestamp
-            val isSameYear = now.get(Calendar.YEAR) == itemCal.get(Calendar.YEAR)
-            val dayDiff = if (isSameYear) {
-                now.get(Calendar.DAY_OF_YEAR) - itemCal.get(Calendar.DAY_OF_YEAR)
-            } else {
-                -1
-            }
-
-            when (dayDiff) {
-                0 -> todayList.add(conv)
-                1 -> yesterdayList.add(conv)
-                else -> earlierList.add(conv)
-            }
-        }
-
-        buildList {
-            if (todayList.isNotEmpty()) add("Today" to todayList)
-            if (yesterdayList.isNotEmpty()) add("Yesterday" to yesterdayList)
-            if (earlierList.isNotEmpty()) add("Earlier" to earlierList)
-        }
-    }
-
-    val waConversations = remember(conversations) { conversations.filter { it.packageName == NotificationMessageEntity.PKG_WHATSAPP } }
-    val igConversations = remember(conversations) { conversations.filter { it.packageName == NotificationMessageEntity.PKG_INSTAGRAM } }
-    val bizConversations = remember(conversations) { conversations.filter { it.packageName == NotificationMessageEntity.PKG_WHATSAPP_BUSINESS } }
-    val deletedConversations = remember(conversations) {
-        conversations.filter { it.hasDeletedMessages }
-    }
-    val editedConversations = remember(conversations) {
-        conversations.filter { it.hasEditedMessages }
-    }
-    val totalMessagesCount = remember(conversations) { conversations.sumOf { it.messageCount } }
 
     Column(
         modifier = modifier
@@ -188,30 +141,68 @@ fun ConversationListScreen(
             .background(CharcoalDarkest)
             .imePadding()
     ) {
-        // --- 1. Top Bar: Header & Actions with overflow menu ---
-        Row(
+        // --- 1. Ambient Gradient Header & Quick Actions ---
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            AiTeal.copy(alpha = 0.09f),
+                            WhatsAppGreen.copy(alpha = 0.04f),
+                            CharcoalDarkest
+                        )
+                    )
+                )
         ) {
-            Column {
-                Text(
-                    text = "Chats",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary,
-                    modifier = Modifier.semantics { heading() }
-                )
-                Text(
-                    text = "${conversations.size} chats · $totalMessagesCount messages" +
-                        if (totalUnreadCount > 0) " · $totalUnreadCount unread" else "",
-                    fontSize = 12.sp,
-                    color = TextSecondary,
-                    modifier = Modifier.padding(top = 2.dp)
-                )
-            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Chats",
+                            fontSize = 25.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.semantics { heading() }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(WhatsAppGreen.copy(alpha = 0.14f))
+                                .border(0.75.dp, WhatsAppGreen.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "OFFLINE VAULT",
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = WhatsAppGreen,
+                                letterSpacing = 0.5.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                    Text(
+                        text = "${filterCounts.totalChats} chats · $totalMessagesCount archived" +
+                            if (totalUnreadCount > 0) " · $totalUnreadCount unread" else "",
+                        fontSize = 12.sp,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 3.dp)
+                    )
+                }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 // "Mark all read" with clear icon and unread dot
@@ -301,6 +292,22 @@ fun ConversationListScreen(
                             }
                         )
                         DropdownMenuItem(
+                            text = { Text("Keep Forever Vault", color = TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.Lock, null, tint = WhatsAppGreen) },
+                            onClick = {
+                                menuExpanded = false
+                                onNavigateToKeepForeverVault()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Smart Vault (AI)", color = TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.AutoAwesome, null, tint = AiTeal) },
+                            onClick = {
+                                menuExpanded = false
+                                onNavigateToSmartVault()
+                            }
+                        )
+                        DropdownMenuItem(
                             text = { Text("Search all messages", color = TextPrimary) },
                             leadingIcon = { Icon(Icons.Default.Search, null, tint = WhatsAppGreen) },
                             onClick = {
@@ -311,7 +318,62 @@ fun ConversationListScreen(
                     }
                 }
             }
+            }
         }
+
+        // --- Quick AI Access Strip (Smart Vault & Ask AI Memory) ---
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(AiTeal.copy(alpha = 0.14f), AiTeal.copy(alpha = 0.05f))
+                        )
+                    )
+                    .border(1.dp, AiTeal.copy(alpha = 0.30f), RoundedCornerShape(12.dp))
+                    .clickable(onClick = onNavigateToSmartVault)
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.Lock, contentDescription = null, tint = AiTeal, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Column {
+                    Text("Smart Vault", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                    Text("IBANs, links & deadlines", fontSize = 10.sp, color = AiTeal)
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(AiBlue.copy(alpha = 0.14f), WhatsAppGreen.copy(alpha = 0.06f))
+                        )
+                    )
+                    .border(1.dp, AiBlue.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                    .clickable(onClick = onNavigateToSearch)
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = AiBlue, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Column {
+                    Text("Ask AI Memory", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                    Text("Semantic & OCR search", fontSize = 10.sp, color = AiBlue)
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
 
         // --- 2. Calm Filled Search Bar (No heavy border when unfocused, accent border only on focus) ---
         Box(
@@ -321,7 +383,7 @@ fun ConversationListScreen(
         ) {
             OutlinedTextField(
                 value = searchQuery,
-                onValueChange = { searchQuery = it },
+                onValueChange = { viewModel.setChatSearchQuery(it) },
                 placeholder = {
                     Text(
                         "Search chats or messages...",
@@ -340,7 +402,7 @@ fun ConversationListScreen(
                 trailingIcon = {
                     if (searchQuery.isNotBlank()) {
                         IconButton(
-                            onClick = { searchQuery = "" },
+                            onClick = { viewModel.setChatSearchQuery("") },
                             modifier = Modifier.size(44.dp)
                         ) {
                             Icon(
@@ -394,55 +456,64 @@ fun ConversationListScreen(
             ) {
                 ChatPlatformFilterChip(
                     label = "All",
-                    count = conversations.size,
+                    count = filterCounts.totalChats,
                     selected = selectedFilter == "ALL",
                     accentColor = WhatsAppGreen,
-                    onClick = { selectedFilter = "ALL" }
+                    onClick = { viewModel.setChatFilterMode("ALL") }
                 )
 
                 ChatPlatformFilterChip(
                     label = "Deleted",
-                    count = deletedConversations.size,
+                    count = filterCounts.deletedChatsCount,
                     selected = selectedFilter == "DELETED",
                     accentColor = StatusDeletedNotice,
                     leadingDotColor = StatusDeletedNotice,
-                    onClick = { selectedFilter = "DELETED" }
+                    onClick = { viewModel.setChatFilterMode("DELETED") }
                 )
 
                 ChatPlatformFilterChip(
                     label = "Edited",
-                    count = editedConversations.size,
+                    count = filterCounts.editedChatsCount,
                     selected = selectedFilter == "EDITED",
                     accentColor = StatusEdited,
                     leadingDotColor = StatusEdited,
-                    onClick = { selectedFilter = "EDITED" }
+                    onClick = { viewModel.setChatFilterMode("EDITED") }
+                )
+
+                ChatPlatformFilterChip(
+                    label = "Calls",
+                    count = filterCounts.callChatsCount,
+                    selected = selectedFilter == "CALLS",
+                    accentColor = Color(0xFF14B8A6),
+                    leadingDotColor = Color(0xFF14B8A6),
+                    onClick = { viewModel.setChatFilterMode("CALLS") }
                 )
 
                 ChatPlatformFilterChip(
                     label = "WhatsApp",
-                    count = waConversations.size,
+                    count = filterCounts.waCount,
                     selected = selectedFilter == "WHATSAPP",
                     accentColor = WhatsAppGreen,
                     platform = "WHATSAPP",
-                    onClick = { selectedFilter = "WHATSAPP" }
+                    onClick = { viewModel.setChatFilterMode("WHATSAPP") }
                 )
 
                 ChatPlatformFilterChip(
                     label = "Instagram",
-                    count = igConversations.size,
+                    count = filterCounts.igCount,
                     selected = selectedFilter == "INSTAGRAM",
                     accentColor = InstagramPink,
                     platform = "INSTAGRAM",
-                    onClick = { selectedFilter = "INSTAGRAM" }
+                    onClick = { viewModel.setChatFilterMode("INSTAGRAM") }
                 )
 
                 ChatPlatformFilterChip(
                     label = "Business",
-                    count = bizConversations.size,
+                    count = filterCounts.bizCount,
                     selected = selectedFilter == "WA_BUSINESS",
                     accentColor = WhatsAppBusinessTeal,
                     platform = "WA_BUSINESS",
-                    onClick = { selectedFilter = "WA_BUSINESS" }
+                    onClick = { viewModel.setChatFilterMode("WA_BUSINESS") }
                 )
 
                 Spacer(modifier = Modifier.width(8.dp))
@@ -479,7 +550,7 @@ fun ConversationListScreen(
         Spacer(modifier = Modifier.height(10.dp))
 
         // --- 4. Chat List with Date Section Headers and Inset Dividers ---
-        if (filteredList.isEmpty()) {
+        if (isPagedListEmpty) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -521,7 +592,7 @@ fun ConversationListScreen(
                             lineHeight = 19.sp
                         )
                         Spacer(modifier = Modifier.height(14.dp))
-                        TextButton(onClick = { searchQuery = "" }) {
+                        TextButton(onClick = { viewModel.setChatSearchQuery("") }) {
                             Text("Clear search", color = WhatsAppGreen, fontWeight = FontWeight.SemiBold)
                         }
                     }
@@ -575,7 +646,7 @@ fun ConversationListScreen(
                         )
                         if (selectedFilter != "ALL") {
                             Spacer(modifier = Modifier.height(12.dp))
-                            TextButton(onClick = { selectedFilter = "ALL" }) {
+                            TextButton(onClick = { viewModel.setChatFilterMode("ALL") }) {
                                 Text("Show all chats", color = WhatsAppGreen, fontWeight = FontWeight.SemiBold)
                             }
                         }
@@ -587,26 +658,31 @@ fun ConversationListScreen(
                 state = conversationListState,
                 modifier = Modifier.fillMaxSize()
             ) {
-                groupedConversations.forEach { (sectionTitle, items) ->
-                    item(key = "section_$sectionTitle") {
-                        DateSectionHeader(title = sectionTitle)
+                items(
+                    count = pagedConversations.itemCount,
+                    key = pagedConversations.itemKey { item ->
+                        "${item.conversationId}_${item.packageName}_${item.conversationTitle}"
+                    }
+                ) { index ->
+                    val item = pagedConversations[index] ?: return@items
+                    val prevItem = if (index > 0) pagedConversations.peek(index - 1) else null
+                    val sectionLabel = remember(item.latestTimestamp) {
+                        DateFormatters.relativeSectionLabel(item.latestTimestamp)
+                    }
+                    val prevSectionLabel = remember(prevItem?.latestTimestamp) {
+                        prevItem?.let { DateFormatters.relativeSectionLabel(it.latestTimestamp) }
                     }
 
-                    itemsIndexed(
-                        items = items,
-                        key = { _, item -> "${item.packageName}_${item.conversationTitle}" }
-                    ) { index, item ->
+                    Column {
+                        if (prevSectionLabel == null || sectionLabel != prevSectionLabel) {
+                            DateSectionHeader(title = sectionLabel)
+                        }
                         ConversationItem(
                             conversation = item,
-                            modifier = Modifier.animateItem(
-                                fadeInSpec = tween(180),
-                                fadeOutSpec = tween(140),
-                                placementSpec = spring(stiffness = 700f, dampingRatio = 0.85f)
-                            ),
-                            onClick = { onNavigateToConversation(item.conversationTitle, item.packageName) },
+                            onClick = { onNavigateToConversation(item.conversationTitle, item.packageName, item.conversationId) },
                             onLongClick = { conversationForPinAction = item }
                         )
-                        if (index < items.lastIndex) {
+                        if (index < pagedConversations.itemCount - 1) {
                             HorizontalDivider(
                                 modifier = Modifier.padding(start = 78.dp, end = 16.dp),
                                 thickness = 0.5.dp,

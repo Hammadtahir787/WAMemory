@@ -32,7 +32,10 @@ class MediaArchiveWorker(
             var archivedCount = 0
             val hasFolders = app.mediaRepository.hasActiveFolderSubscriptions()
             if (settings.isAutoMediaScanEnabled || hasFolders) {
+                app.whatsappMediaObserver.start()
+                app.whatsappMediaObserver.refreshWatchedFolders()
                 archivedCount = app.mediaRepository.scanAndArchiveFolders()
+                app.mediaRepository.relinkUnlinkedMediaNotifications()
                 Log.d(TAG, "Media scan finished: archived $archivedCount files (runAttempt=$runAttemptCount, isNotificationScan=$isNotificationScan)")
 
                 // Bounded retry for notification scans:
@@ -45,6 +48,14 @@ class MediaArchiveWorker(
                 }
             } else {
                 Log.d(TAG, "MediaArchiveWorker executed, but isAutoMediaScanEnabled is false. Skipping media scan.")
+            }
+
+            if (settings.isAiMediaOcrEnabled || settings.isAiSemanticSearchEnabled || settings.isAiSmartVaultEnabled) {
+                AiIndexingWorker.enqueueIncremental(
+                    context = app,
+                    delaySeconds = 2L,
+                    requiresCharging = settings.isAiBackfillWhileChargingOnly
+                )
             }
 
             // Prune old notifications according to retention policy

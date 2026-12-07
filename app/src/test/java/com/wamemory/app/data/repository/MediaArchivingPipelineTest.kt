@@ -1,7 +1,15 @@
 package com.wamemory.app.data.repository
 
+import com.wamemory.app.data.local.dao.FolderSubscriptionDao
+import com.wamemory.app.data.local.dao.MediaDao
+import com.wamemory.app.data.local.dao.NotificationDao
 import com.wamemory.app.data.local.entity.MediaFileEntity
 import com.wamemory.app.util.MediaHelper
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
+import kotlinx.coroutines.test.runTest
+import java.lang.reflect.Proxy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -288,5 +296,463 @@ class MediaArchivingPipelineTest {
         assertEquals(1, audio.size)
         assertEquals("img1.jpg", photos[0].fileName)
         assertEquals("img2.png", photos[1].fileName)
+    }
+
+    @Test
+    fun clearAllMedia_deletesPrivateMediaAndThumbnailsAndSkipsPreClearFiles() = runTest {
+        val extRoot = tempFolder.newFolder("ext_files")
+        val intRoot = tempFolder.newFolder("int_files")
+        val extArchived = File(extRoot, "archived_media/IMAGE").apply { mkdirs() }
+        val extThumbs = File(extRoot, "notification_thumbnails").apply { mkdirs() }
+        val intArchived = File(intRoot, "archived_media/AUDIO").apply { mkdirs() }
+        val intThumbs = File(intRoot, "notification_thumbnails").apply { mkdirs() }
+
+        val f1 = File(extArchived, "photo_1.jpg").apply { writeText("img1") }
+        val f2 = File(extThumbs, "thumb_1.webp").apply { writeText("thumb1") }
+        val f3 = File(intArchived, "vn_1.opus").apply { writeText("vn1") }
+        val f4 = File(intThumbs, "thumb_2.webp").apply { writeText("thumb2") }
+
+        val prefsMap = mutableMapOf<String, Long>()
+        val fakeEditor = Proxy.newProxyInstance(
+            SharedPreferences.Editor::class.java.classLoader,
+            arrayOf(SharedPreferences.Editor::class.java)
+        ) { proxy, method, args ->
+            when (method.name) {
+                "putLong" -> {
+                    prefsMap[args[0] as String] = (args[1] as Number).toLong()
+                    proxy
+                }
+                "apply", "commit" -> if (method.name == "commit") true else null
+                else -> proxy
+            }
+        } as SharedPreferences.Editor
+        val fakePrefs = Proxy.newProxyInstance(
+            SharedPreferences::class.java.classLoader,
+            arrayOf(SharedPreferences::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "getLong" -> prefsMap[args[0] as String] ?: (args[1] as Number).toLong()
+                "edit" -> fakeEditor
+                else -> null
+            }
+        } as SharedPreferences
+        val fakeContext = object : ContextWrapper(null) {
+            override fun getExternalFilesDir(type: String?): File = extRoot
+            override fun getFilesDir(): File = intRoot
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = fakePrefs
+        }
+
+        val mediaRecords = mutableListOf(
+            MediaFileEntity(1L, "content://1", "photo_1.jpg", "WhatsApp Images", "image/jpeg", 4L, 1000L, MediaFileEntity.TYPE_IMAGE, true, f1.absolutePath, "sha1")
+        )
+        val fakeMediaDao = Proxy.newProxyInstance(
+            MediaDao::class.java.classLoader,
+            arrayOf(MediaDao::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "getAllMediaList" -> mediaRecords.toList()
+                "deleteAll", "deleteUnprotectedMedia" -> {
+                    val count = mediaRecords.count { !it.isProtected }
+                    mediaRecords.removeAll { !it.isProtected }
+                    count
+                }
+                else -> null
+            }
+        } as MediaDao
+        val fakeFolderDao = Proxy.newProxyInstance(
+            FolderSubscriptionDao::class.java.classLoader,
+            arrayOf(FolderSubscriptionDao::class.java)
+        ) { _, method, _ ->
+            if (method.name == "getAllFolders") kotlinx.coroutines.flow.flowOf(emptyList<Any>()) else null
+        } as FolderSubscriptionDao
+        var clearedThumbLinks = 0
+        val fakeNotifDao = Proxy.newProxyInstance(
+            NotificationDao::class.java.classLoader,
+            arrayOf(NotificationDao::class.java)
+        ) { _, method, _ ->
+            if (method.name == "clearAllMediaThumbnailLinks") {
+                clearedThumbLinks = 3
+                3
+            } else null
+        } as NotificationDao
+
+        val repo = MediaRepository(fakeContext, fakeMediaDao, fakeFolderDao, fakeNotifDao)
+        val deletedRows = repo.clearAllMedia()
+
+        assertEquals(1, deletedRows)
+        assertTrue(mediaRecords.isEmpty())
+        assertEquals(3, clearedThumbLinks)
+        assertFalse(f1.exists())
+        assertFalse(f2.exists())
+        assertFalse(f3.exists())
+        assertFalse(f4.exists())
+
+        // Pre-clear file timestamp must be skipped after clearAllMedia(), while post-clear files are allowed
+        assertTrue(repo.shouldSkipForClearedWatermark(1000L))
+        assertFalse(repo.shouldSkipForClearedWatermark(System.currentTimeMillis() + 60_000L))
+    }
+
+    @Test
+    fun urgentStandardScan_skipsSentSubdirAndOldFilesWhilePrioritizingNewestImages() = runTest {
+        val intRoot = tempFolder.newFolder("urgent_int")
+        val extRoot = tempFolder.newFolder("urgent_ext")
+        val waImagesDir = File(extRoot, "WhatsApp/Media/WhatsApp Images").apply { mkdirs() }
+        val sentDir = File(waImagesDir, "Sent").apply { mkdirs() }
+        val privateDir = File(waImagesDir, "Private").apply { mkdirs() }
+
+        val now = System.currentTimeMillis()
+        // Old photo from 2 days ago (must be skipped in urgent scan)
+        File(waImagesDir, "old_photo.jpg").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+            setLastModified(now - 2L * 86_400_000L)
+        }
+        // Outgoing photo in Sent folder (Sent directory must be excluded during urgent scan)
+        File(sentDir, "sent_photo.jpg").apply {
+            writeBytes(byteArrayOf(4, 5, 6))
+            setLastModified(now - 2_000L)
+        }
+        // Earlier incoming photo
+        File(waImagesDir, "incoming_first.jpg").apply {
+            writeBytes(byteArrayOf(7, 8, 9))
+            setLastModified(now - 10_000L)
+        }
+        // Latest incoming photo that sender is about to delete (must be processed FIRST!)
+        File(waImagesDir, "incoming_latest.jpg").apply {
+            writeBytes(byteArrayOf(10, 11, 12, 13))
+            setLastModified(now - 1_000L)
+        }
+
+        val prefs = Proxy.newProxyInstance(
+            SharedPreferences::class.java.classLoader,
+            arrayOf(SharedPreferences::class.java)
+        ) { _, method, args ->
+            if (method.name == "getLong") args[1] as Long else null
+        } as SharedPreferences
+        val fakeContext = object : ContextWrapper(null) {
+            override fun getExternalFilesDir(type: String?): File = extRoot
+            override fun getFilesDir(): File = intRoot
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
+        }
+        val fakeMediaDao = Proxy.newProxyInstance(MediaDao::class.java.classLoader, arrayOf(MediaDao::class.java)) { _, _, _ -> null } as MediaDao
+        val fakeFolderDao = Proxy.newProxyInstance(FolderSubscriptionDao::class.java.classLoader, arrayOf(FolderSubscriptionDao::class.java)) { _, _, _ -> null } as FolderSubscriptionDao
+
+        val repo = MediaRepository(fakeContext, fakeMediaDao, fakeFolderDao)
+        val (selectedFiles, selectedDirs) = repo.selectUrgentStandardFiles(
+            children = waImagesDir.listFiles(),
+            targetMediaType = MediaFileEntity.TYPE_IMAGE,
+            urgentRecentOnlyMillis = now - 60_000L
+        )
+
+        assertEquals(listOf("incoming_latest.jpg", "incoming_first.jpg"), selectedFiles.map { it.name })
+        assertTrue(selectedDirs.any { it.name == "Private" })
+        assertFalse("Sent folder must be skipped in urgent scan", selectedDirs.any { it.name == "Sent" })
+    }
+
+    @Test
+    fun relinkAndRepair_strictlyBlocksCrossChatSentAndStaleMediaLinks() = runTest {
+        val intRoot = tempFolder.newFolder("iso_int")
+        val extRoot = tempFolder.newFolder("iso_ext")
+        val thumbsDir = File(extRoot, "notification_thumbnails").apply { mkdirs() }
+        val archivedDir = File(extRoot, "archived_media/IMAGE").apply { mkdirs() }
+
+        val otherChatThumb = File(thumbsDir, "thumb_com_whatsapp_1000000_abc_picture.webp").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val sentPhoto = File(archivedDir, "sent_doc.jpg").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+        val staleOtherChatPhoto = File(archivedDir, "release_notes.jpg").apply { writeBytes(byteArrayOf(7, 8, 9)) }
+        val daniExactPhoto = File(archivedDir, "dani_photo.jpg").apply { writeBytes(byteArrayOf(10, 11, 12)) }
+
+        val baseTime = 1_750_000_000_000L
+        val mediaList = listOf(
+            MediaFileEntity(1L, "u1", "thumb.webp", "notification_thumbnails", "image/webp", 3L, baseTime, MediaFileEntity.TYPE_IMAGE, true, otherChatThumb.absolutePath, "s1", associatedConversation = "Other Group"),
+            MediaFileEntity(2L, "u2", "sent_doc.jpg", "WhatsApp Images/Sent", "image/jpeg", 3L, baseTime + 2_000L, MediaFileEntity.TYPE_IMAGE, true, sentPhoto.absolutePath, "s2", associatedConversation = null),
+            MediaFileEntity(3L, "u3", "release_notes.jpg", "WhatsApp Images", "image/jpeg", 3L, baseTime + 90_000L, MediaFileEntity.TYPE_IMAGE, true, staleOtherChatPhoto.absolutePath, "s3", associatedConversation = null),
+            MediaFileEntity(4L, "u4", "dani_photo.jpg", "WhatsApp Images", "image/jpeg", 3L, baseTime + 5_000L, MediaFileEntity.TYPE_IMAGE, true, daniExactPhoto.absolutePath, "s4", associatedConversation = "Dani")
+        )
+
+        val msgs = mutableListOf(
+            // Badly linked to another chat's release_notes photo (>25s gap)
+            com.wamemory.app.data.local.entity.NotificationMessageEntity(
+                id = 10L, packageName = "com.whatsapp", conversationTitle = "Dani", senderName = "Dani",
+                messageText = "Sent a photo", timestamp = baseTime, postTimeMillis = baseTime,
+                mediaTypeHint = "PHOTO", thumbnailPath = staleOtherChatPhoto.absolutePath
+            ),
+            // Legitimately linked to Dani's photo
+            com.wamemory.app.data.local.entity.NotificationMessageEntity(
+                id = 11L, packageName = "com.whatsapp", conversationTitle = "Dani", senderName = "Dani",
+                messageText = "Sent a photo", timestamp = baseTime + 4_000L, postTimeMillis = baseTime + 4_000L,
+                mediaTypeHint = "PHOTO", thumbnailPath = daniExactPhoto.absolutePath
+            ),
+            // Duplicate share of daniExactPhoto on a different timestamp -> should be cleared on the non-keeper!
+            com.wamemory.app.data.local.entity.NotificationMessageEntity(
+                id = 12L, packageName = "com.whatsapp", conversationTitle = "Dani", senderName = "Dani",
+                messageText = "Sent a photo", timestamp = baseTime - 30_000L, postTimeMillis = baseTime - 30_000L,
+                mediaTypeHint = "PHOTO", thumbnailPath = daniExactPhoto.absolutePath
+            )
+        )
+
+        val prefs = Proxy.newProxyInstance(SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
+            if (m.name == "getLong") a[1] as Long else null
+        } as SharedPreferences
+        val fakeContext = object : ContextWrapper(null) {
+            override fun getExternalFilesDir(type: String?): File = extRoot
+            override fun getFilesDir(): File = intRoot
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
+        }
+        val fakeMediaDao = Proxy.newProxyInstance(MediaDao::class.java.classLoader, arrayOf(MediaDao::class.java)) { _, m, _ ->
+            if (m.name == "getAllMediaList") mediaList else null
+        } as MediaDao
+        val fakeFolderDao = Proxy.newProxyInstance(FolderSubscriptionDao::class.java.classLoader, arrayOf(FolderSubscriptionDao::class.java)) { _, _, _ -> null } as FolderSubscriptionDao
+        val fakeNotifDao = Proxy.newProxyInstance(NotificationDao::class.java.classLoader, arrayOf(NotificationDao::class.java)) { _, m, a ->
+            when (m.name) {
+                "getMessagesWithThumbnails" -> msgs.filter { !it.thumbnailPath.isNullOrBlank() }
+                "clearThumbnailByIds" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val ids = a[0] as List<Long>
+                    var c = 0
+                    for (i in msgs.indices) {
+                        if (msgs[i].id in ids) {
+                            msgs[i] = msgs[i].copy(thumbnailPath = null)
+                            c++
+                        }
+                    }
+                    c
+                }
+                else -> null
+            }
+        } as NotificationDao
+
+        val repo = MediaRepository(fakeContext, fakeMediaDao, fakeFolderDao, fakeNotifDao)
+
+        // Direct validation checks
+        assertFalse(repo.isMediaCandidateValidForMessage(mediaList[0], "Dani", baseTime, isSelfSender = false))
+        assertFalse(repo.isMediaCandidateValidForMessage(mediaList[1], "Dani", baseTime, isSelfSender = false))
+        assertFalse(repo.isMediaCandidateValidForMessage(mediaList[2], "Dani", baseTime, isSelfSender = false))
+        assertTrue(repo.isMediaCandidateValidForMessage(mediaList[3], "Dani", baseTime, isSelfSender = false))
+
+        // Repair existing bad/duplicate links
+        val cleared = repo.repairCrossChatMediaLinks()
+        assertEquals(2, cleared)
+        assertNull(msgs[0].thumbnailPath)
+        assertEquals(daniExactPhoto.absolutePath, msgs[1].thumbnailPath)
+        assertNull(msgs[2].thumbnailPath)
+    }
+
+    @Test
+    fun dpAndLargePreviewPaths_areRejectedAndCleanedUpOnViewOnceMessages() = runTest {
+        assertTrue(com.wamemory.app.util.NotificationMediaExtractor.isAvatarOrDpPath("/tmp/thumb_wa_123_icon.webp"))
+        assertTrue(com.wamemory.app.util.NotificationMediaExtractor.isAvatarOrDpPath("/tmp/thumb_wa_123_large_icon_big.webp"))
+        assertTrue(com.wamemory.app.util.NotificationMediaExtractor.isAvatarOrDpPath("/tmp/thumb_wa_123_large_preview.webp"))
+        assertFalse(com.wamemory.app.util.NotificationMediaExtractor.isAvatarOrDpPath("/tmp/thumb_wa_123_picture.webp"))
+        assertFalse(com.wamemory.app.util.NotificationMediaExtractor.isAvatarOrDpPath("/tmp/thumb_wa_123_picture_icon.webp"))
+
+        val extRoot = tempFolder.newFolder("dp_ext")
+        val intRoot = tempFolder.newFolder("dp_int")
+        val fakeDpThumb = File(extRoot, "thumb_com_whatsapp_1000_abc_large_preview.webp").apply {
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+        }
+        val fakeVoiceImage = File(extRoot, "thumb_com_instagram_android_1500_picture.webp").apply {
+            writeBytes(byteArrayOf(2, 4, 6, 8))
+        }
+        val realPicture = File(extRoot, "thumb_com_whatsapp_2000_def_picture.webp").apply {
+            writeBytes(byteArrayOf(5, 6, 7, 8))
+        }
+        val realAudio = File(extRoot, "PTT-20261206-WA0001.opus").apply {
+            writeBytes(byteArrayOf(9, 8, 7, 6))
+        }
+
+        assertTrue(com.wamemory.app.util.NotificationMediaExtractor.isPlayableAudioPath(realAudio.name))
+        assertTrue(com.wamemory.app.util.NotificationMediaExtractor.isPlayableAudioPath("ig_voice.m4a"))
+        assertFalse(com.wamemory.app.util.NotificationMediaExtractor.isPlayableAudioPath(fakeVoiceImage.name))
+        assertTrue(com.wamemory.app.util.NotificationMediaExtractor.isNonAudioImagePath(fakeVoiceImage.name))
+
+        val msgs = mutableListOf(
+            com.wamemory.app.data.local.entity.NotificationMessageEntity(
+                id = 10L,
+                packageName = "com.whatsapp",
+                conversationTitle = "Dani",
+                senderName = "Dani",
+                messageText = "① Sent a photo",
+                timestamp = 1700000001000L,
+                postTimeMillis = 1700000001000L,
+                mediaTypeHint = "PHOTO",
+                isViewOnce = true,
+                thumbnailPath = fakeDpThumb.absolutePath,
+                fingerprint = "fp_dp_1",
+                captureFingerprint = "cfp_dp_1"
+            ),
+            com.wamemory.app.data.local.entity.NotificationMessageEntity(
+                id = 11L,
+                packageName = "com.whatsapp",
+                conversationTitle = "Dani",
+                senderName = "Dani",
+                messageText = "📷 Sent a photo",
+                timestamp = 1700000002000L,
+                postTimeMillis = 1700000002000L,
+                mediaTypeHint = "PHOTO",
+                isViewOnce = false,
+                thumbnailPath = realPicture.absolutePath,
+                fingerprint = "fp_dp_2",
+                captureFingerprint = "cfp_dp_2"
+            ),
+            com.wamemory.app.data.local.entity.NotificationMessageEntity(
+                id = 12L,
+                packageName = "com.instagram.android",
+                conversationTitle = "hania",
+                senderName = "hania",
+                messageText = "Sent a voice message.",
+                timestamp = 1700000003000L,
+                postTimeMillis = 1700000003000L,
+                mediaTypeHint = "VOICE",
+                thumbnailPath = fakeVoiceImage.absolutePath,
+                fingerprint = "fp_dp_3",
+                captureFingerprint = "cfp_dp_3"
+            ),
+            com.wamemory.app.data.local.entity.NotificationMessageEntity(
+                id = 13L,
+                packageName = "com.whatsapp",
+                conversationTitle = "Dani",
+                senderName = "Dani",
+                messageText = "🎤 Voice message",
+                timestamp = 1700000004000L,
+                postTimeMillis = 1700000004000L,
+                mediaTypeHint = "VOICE",
+                thumbnailPath = realAudio.absolutePath,
+                fingerprint = "fp_dp_4",
+                captureFingerprint = "cfp_dp_4"
+            )
+        )
+
+        val prefs = Proxy.newProxyInstance(SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
+            if (m.name == "getLong") a[1] as Long else null
+        } as SharedPreferences
+        val fakeContext = object : ContextWrapper(null) {
+            override fun getExternalFilesDir(type: String?): File = extRoot
+            override fun getFilesDir(): File = intRoot
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
+        }
+        val fakeMediaDao = Proxy.newProxyInstance(MediaDao::class.java.classLoader, arrayOf(MediaDao::class.java)) { _, m, _ ->
+            if (m.name == "getAllMediaList") emptyList<MediaFileEntity>() else null
+        } as MediaDao
+        val fakeFolderDao = Proxy.newProxyInstance(FolderSubscriptionDao::class.java.classLoader, arrayOf(FolderSubscriptionDao::class.java)) { _, _, _ -> null } as FolderSubscriptionDao
+        val fakeNotifDao = Proxy.newProxyInstance(NotificationDao::class.java.classLoader, arrayOf(NotificationDao::class.java)) { _, m, a ->
+            when (m.name) {
+                "getMessagesWithThumbnails" -> msgs.filter { !it.thumbnailPath.isNullOrBlank() }
+                "clearThumbnailByIds" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val ids = a[0] as List<Long>
+                    var c = 0
+                    for (i in msgs.indices) {
+                        if (msgs[i].id in ids) {
+                            msgs[i] = msgs[i].copy(thumbnailPath = null)
+                            c++
+                        }
+                    }
+                    c
+                }
+                else -> null
+            }
+        } as NotificationDao
+
+        val repo = MediaRepository(fakeContext, fakeMediaDao, fakeFolderDao, fakeNotifDao)
+        val repaired = repo.repairCrossChatMediaLinks()
+
+        assertEquals(2, repaired)
+        assertNull(msgs[0].thumbnailPath)
+        assertFalse(fakeDpThumb.exists())
+        assertEquals(realPicture.absolutePath, msgs[1].thumbnailPath)
+        assertTrue(realPicture.exists())
+        assertNull(msgs[2].thumbnailPath)
+        assertEquals(realAudio.absolutePath, msgs[3].thumbnailPath)
+        assertTrue(realAudio.exists())
+    }
+
+    @Test
+    fun findPlayableAudioForNotification_blocksSentAndCrossAppAudioAndSupportsSafUris() = runTest {
+        val extRoot = tempFolder.newFolder("audio_ext")
+        val intRoot = tempFolder.newFolder("audio_int")
+        val baseTime = 1_760_000_000_000L
+
+        val waAudio = File(extRoot, "PTT-20261206-WA0001.opus").apply {
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+        }
+        val sentAudio = File(extRoot, "AUD-20261206-WA0002.m4a").apply {
+            writeBytes(byteArrayOf(5, 6, 7, 8))
+        }
+
+        val candidates = listOf(
+            MediaFileEntity(
+                id = 1L,
+                uriString = "file://${sentAudio.absolutePath}",
+                fileName = sentAudio.name,
+                relativePath = "WhatsApp Audio/Sent",
+                mimeType = "audio/mp4",
+                fileSizeBytes = 4L,
+                dateAddedMillis = baseTime + 1_000L,
+                mediaType = MediaFileEntity.TYPE_AUDIO,
+                isArchivedToPrivate = true,
+                privateStoragePath = sentAudio.absolutePath,
+                checksumSha256 = "s_sent"
+            ),
+            MediaFileEntity(
+                id = 2L,
+                uriString = "content://com.android.externalstorage.documents/tree/wa/document/PTT-20261206-WA0001.opus",
+                fileName = waAudio.name,
+                relativePath = "WhatsApp Voice Notes",
+                mimeType = "audio/ogg",
+                fileSizeBytes = 4L,
+                dateAddedMillis = baseTime + 2_000L,
+                mediaType = MediaFileEntity.TYPE_AUDIO,
+                isArchivedToPrivate = false,
+                privateStoragePath = null,
+                checksumSha256 = "s_wa"
+            )
+        )
+
+        val prefs = Proxy.newProxyInstance(SharedPreferences::class.java.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
+            if (m.name == "getLong") a[1] as Long else null
+        } as SharedPreferences
+        val fakeContext = object : ContextWrapper(null) {
+            override fun getExternalFilesDir(type: String?): File = extRoot
+            override fun getFilesDir(): File = intRoot
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
+        }
+        val fakeMediaDao = Proxy.newProxyInstance(MediaDao::class.java.classLoader, arrayOf(MediaDao::class.java)) { _, m, _ ->
+            when (m.name) {
+                "findClosestMediaCandidates" -> candidates
+                else -> null
+            }
+        } as MediaDao
+        val fakeFolderDao = Proxy.newProxyInstance(FolderSubscriptionDao::class.java.classLoader, arrayOf(FolderSubscriptionDao::class.java)) { _, m, _ ->
+            when (m.name) {
+                "getAutoScanFolders" -> emptyList<Any>()
+                else -> null
+            }
+        } as FolderSubscriptionDao
+        val fakeNotifDao = Proxy.newProxyInstance(NotificationDao::class.java.classLoader, arrayOf(NotificationDao::class.java)) { _, m, _ ->
+            when (m.name) {
+                "getAllLinkedThumbnailPaths" -> emptyList<String>()
+                else -> null
+            }
+        } as NotificationDao
+
+        val repo = MediaRepository(fakeContext, fakeMediaDao, fakeFolderDao, fakeNotifDao)
+
+        // Instagram voice note must NOT pull in WhatsApp's voice note
+        val igResult = repo.findPlayableAudioForNotification(
+            timestamp = baseTime,
+            conversationTitle = "hania",
+            packageName = "com.instagram.android"
+        )
+        assertNull(igResult)
+
+        // WhatsApp voice note skips Sent/ and resolves the SAF audio content:// URI cleanly
+        val waResult = repo.findPlayableAudioForNotification(
+            timestamp = baseTime,
+            conversationTitle = "Dani",
+            packageName = "com.whatsapp"
+        )
+        assertEquals(
+            "content://com.android.externalstorage.documents/tree/wa/document/PTT-20261206-WA0001.opus",
+            waResult
+        )
     }
 }

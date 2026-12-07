@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
@@ -39,6 +40,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -48,6 +50,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.wamemory.app.data.local.entity.MediaFileEntity
 import com.wamemory.app.ui.theme.CharcoalBorder
 import com.wamemory.app.ui.theme.CharcoalDarkest
@@ -70,17 +73,20 @@ fun MediaGridItem(
     isSelectionMode: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val pressScale by animateFloatAsState(
-        targetValue = if (isPressed) 0.96f else 1f,
-        animationSpec = spring(stiffness = 800f, dampingRatio = 0.76f),
-        label = "media card press"
-    )
-    val model = if (!media.privateStoragePath.isNullOrBlank()) {
-        File(media.privateStoragePath)
-    } else {
-        Uri.parse(media.uriString)
+    val context = LocalContext.current
+    val model = remember(media.id, media.privateStoragePath, media.uriString) {
+        if (!media.privateStoragePath.isNullOrBlank()) {
+            File(media.privateStoragePath)
+        } else {
+            Uri.parse(media.uriString)
+        }
+    }
+    val imageRequest = remember(media.id, model) {
+        ImageRequest.Builder(context)
+            .data(model)
+            .size(240)
+            .memoryCacheKey("grid_${media.id}")
+            .build()
     }
 
     val typeDescription = when (media.mediaType) {
@@ -93,11 +99,6 @@ fun MediaGridItem(
     Box(
         modifier = modifier
             .aspectRatio(1f)
-            .graphicsLayer {
-                scaleX = pressScale
-                scaleY = pressScale
-                shadowElevation = if (isPressed) 8f else 2f
-            }
             .semantics {
                 role = Role.Button
                 contentDescription = "$typeDescription: ${media.fileName}, size ${formatBytes(media.fileSizeBytes)}. Tap to open, long press for details."
@@ -110,8 +111,6 @@ fun MediaGridItem(
                 shape = RoundedCornerShape(12.dp)
             )
             .combinedClickable(
-                interactionSource = interactionSource,
-                indication = null,
                 onClick = onClick,
                 onLongClick = onLongClick
             )
@@ -153,13 +152,32 @@ fun MediaGridItem(
                 )
             }
         }
+        if (media.isProtected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(CharcoalDarkest.copy(alpha = 0.82f))
+                    .border(0.75.dp, com.wamemory.app.ui.theme.AiTeal.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 5.dp, vertical = 3.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = "Protected in Vault",
+                    tint = com.wamemory.app.ui.theme.AiTeal,
+                    modifier = Modifier.size(12.dp)
+                )
+            }
+        }
         when (media.mediaType) {
             MediaFileEntity.TYPE_IMAGE,
             MediaFileEntity.TYPE_VIDEO -> {
                 AsyncImage(
-                    model = model,
+                    model = imageRequest,
                     contentDescription = media.fileName,
                     contentScale = ContentScale.Crop,
+                    filterQuality = androidx.compose.ui.graphics.FilterQuality.Low,
                     modifier = Modifier.fillMaxSize()
                 )
 

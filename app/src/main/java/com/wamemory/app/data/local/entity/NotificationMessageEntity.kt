@@ -11,6 +11,8 @@ import androidx.room.PrimaryKey
 @Entity(
     tableName = "notification_messages",
     indices = [
+        Index(value = ["conversationId"]),
+        Index(value = ["conversationId", "timestamp"]),
         Index(value = ["conversationTitle"]),
         Index(value = ["timestamp"]),
         Index(value = ["packageName"]),
@@ -20,7 +22,9 @@ import androidx.room.PrimaryKey
         // A notification callback is an event distinct from the logical message identity.
         // Keep it unique as well so a replayed callback cannot insert a second row when
         // Android changes the notification payload shape between deliveries.
-        Index(value = ["captureFingerprint"], unique = true)
+        Index(value = ["captureFingerprint"], unique = true),
+        Index(value = ["isProtected"]),
+        Index(value = ["isProtected", "protectedAt"])
     ]
 )
 data class NotificationMessageEntity(
@@ -48,13 +52,28 @@ data class NotificationMessageEntity(
     val archivedAtMillis: Long = System.currentTimeMillis(),
     val fingerprint: String = "",
     val captureFingerprint: String = "",
-    val thumbnailPath: String? = null
+    val thumbnailPath: String? = null,
+    val conversationId: String = "",
+    val isViewOnce: Boolean = false,
+    val isProtected: Boolean = false,
+    val protectedAt: Long? = null
 ) {
     companion object {
         const val STATUS_CAPTURED = "CAPTURED"
         const val STATUS_EDITED = "EDITED"
         const val STATUS_DELETED_NOTICE = "DELETED_NOTICE"
         const val STATUS_PREVIEW_HIDDEN = "PREVIEW_HIDDEN"
+        const val STATUS_CALL_LOG = "CALL_LOG"
+
+        fun isCallLog(status: String): Boolean = status == STATUS_CALL_LOG
+
+        fun isMissedCallText(text: String): Boolean {
+            val lower = text.trim().lowercase()
+            return lower.contains("missed") ||
+                lower.contains("unanswered") ||
+                lower.contains("no answer") ||
+                lower.contains("declined")
+        }
 
         const val MEDIA_HINT_PHOTO = "PHOTO"
         const val MEDIA_HINT_VIDEO = "VIDEO"
@@ -68,16 +87,29 @@ data class NotificationMessageEntity(
         const val PKG_WHATSAPP_BUSINESS = "com.whatsapp.w4b"
         const val PKG_INSTAGRAM = "com.instagram.android"
 
+        private val INVISIBLE_MARKS_REGEX = Regex("[\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
+        private val IG_ACCOUNT_PREFIX_REGEX = Regex(
+            "^\\((?:_[a-zA-Z0-9._]{1,29}|[a-zA-Z0-9._]*[._][a-zA-Z0-9._]{2,29})\\)\\s+"
+        )
+
         /**
          * Normalizes conversation titles and sender names by stripping ephemeral notification
-         * suffixes such as "(2 messages)", "(3 new messages)", or "(2)" added by WhatsApp.
+         * suffixes such as "(2 messages)", "(3 new messages)", or "(2)" added by WhatsApp,
+         * Instagram multi-account handle prefixes such as "(_account) ", and invisible Unicode marks.
          */
         fun normalizeTitle(title: String?): String? {
             if (title.isNullOrBlank()) return null
-            var cleaned = title.trim()
+            var cleaned = title
+                .replace('\u00A0', ' ')
+                .replace(INVISIBLE_MARKS_REGEX, "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            cleaned = cleaned.replace(IG_ACCOUNT_PREFIX_REGEX, "").trim()
+            cleaned = cleaned.replace(Regex("\\s*:\\s*$"), "")
             cleaned = cleaned.replace(Regex("\\s*\\(\\d+\\s+new\\s+messages?\\)$", RegexOption.IGNORE_CASE), "")
             cleaned = cleaned.replace(Regex("\\s*\\(\\d+\\s+messages?\\)$", RegexOption.IGNORE_CASE), "")
             cleaned = cleaned.replace(Regex("\\s*\\(\\d+\\)$"), "")
+            cleaned = cleaned.replace(Regex("\\s*:\\s*$"), "")
             val result = cleaned.trim().ifBlank { null } ?: return null
             if (result.matches(Regex("^\\d+\\s+new\\s+messages?.*$", RegexOption.IGNORE_CASE)) ||
                 result.matches(Regex("^\\d+\\s+messages?.*$", RegexOption.IGNORE_CASE))
@@ -85,6 +117,28 @@ data class NotificationMessageEntity(
                 return null
             }
             return result
+        }
+
+        fun isReactionSenderCorruption(senderName: String?): Boolean {
+            if (senderName.isNullOrBlank()) return false
+            val trimmed = senderName.trim()
+            return trimmed.matches(Regex("^(?:reacted|liked|loved)\\b.*\\bto your message\\b.*$", RegexOption.IGNORE_CASE))
+        }
+
+        /**
+         * Generates a deterministic thread key from package name, group flag, and normalized conversation title.
+         * Ensures WhatsApp and WhatsApp Business remain separated and unread counts like "(2 messages)"
+         * never split one chat into multiple threads.
+         */
+        fun generateConversationId(
+            packageName: String,
+            isGroup: Boolean,
+            conversationTitle: String
+        ): String {
+            val normPkg = packageName.trim().lowercase()
+            val cleanConv = (normalizeTitle(conversationTitle) ?: conversationTitle.trim()).lowercase()
+            val kind = if (isGroup) "GROUP" else "DM"
+            return sha256("THREAD|$normPkg|$kind|$cleanConv")
         }
 
         fun isGenericConversationTitle(title: String?): Boolean {

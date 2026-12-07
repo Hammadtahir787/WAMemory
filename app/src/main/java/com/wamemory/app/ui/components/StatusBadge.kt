@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -47,6 +48,9 @@ fun StatusBadge(
         }
         status == NotificationMessageEntity.STATUS_PREVIEW_HIDDEN -> {
             Triple("Hidden", Icons.Default.VisibilityOff, StatusHidden)
+        }
+        status == NotificationMessageEntity.STATUS_CALL_LOG -> {
+            Triple("Call Log", Icons.Default.Call, StatusCaptured)
         }
         else -> {
             Triple("Captured", Icons.Default.Check, StatusCaptured)

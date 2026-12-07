@@ -11,14 +11,26 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -41,15 +53,12 @@ import com.wamemory.app.ui.theme.TealAccent
 import com.wamemory.app.ui.theme.TextMuted
 import com.wamemory.app.ui.theme.TextPrimary
 import com.wamemory.app.ui.theme.TextSecondary
+import com.wamemory.app.util.DateFormatters
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.FilterChip
@@ -181,7 +190,7 @@ fun ImageViewerScreen(
     val currentMedia = media
     val formattedDate = remember(currentMedia?.dateAddedMillis) {
         if (currentMedia != null && currentMedia.dateAddedMillis > 0) {
-            SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.getDefault()).format(Date(currentMedia.dateAddedMillis))
+            DateFormatters.formatFullDateTime(currentMedia.dateAddedMillis)
         } else "Unknown"
     }
 
@@ -195,6 +204,10 @@ fun ImageViewerScreen(
             Text("Media file not found", color = TextMuted)
         }
         return
+    }
+
+    var manualProtectOverride by remember(currentMedia.id, currentMedia.isProtected) {
+        mutableStateOf(currentMedia.isProtected)
     }
 
     val fileSource = if (!currentMedia.privateStoragePath.isNullOrBlank()) {
@@ -252,6 +265,30 @@ fun ImageViewerScreen(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
+                if (currentMedia.id > 0L) {
+                    IconButton(
+                        onClick = {
+                            val nextProtect = !manualProtectOverride
+                            manualProtectOverride = nextProtect
+                            viewModel.toggleMediaProtected(currentMedia.id, nextProtect) { updated ->
+                                Toast.makeText(
+                                    context,
+                                    if (nextProtect) "Protected in Keep Forever Vault" else "Removed from Vault protection",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (manualProtectOverride) Icons.Default.Lock else Icons.Outlined.LockOpen,
+                            contentDescription = if (manualProtectOverride) "Protected in Vault" else "Keep Forever in Vault",
+                            tint = if (manualProtectOverride) TealAccent else TextSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
                 if (scale > 1.05f) {
                     IconButton(
                         onClick = {
@@ -513,6 +550,75 @@ fun ImageViewerScreen(
                     fontSize = 11.sp,
                     color = TextMuted
                 )
+            }
+
+            if (!currentMedia.aiTags.isNullOrBlank() || !currentMedia.ocrText.isNullOrBlank()) {
+                val clipboardManager = LocalClipboardManager.current
+                val viewerContext = LocalContext.current
+                Spacer(modifier = Modifier.height(8.dp))
+                if (!currentMedia.aiTags.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        currentMedia.aiTags.split(",").map { it.trim() }.filter { it.isNotEmpty() }.take(4).forEach { tag ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(TealAccent.copy(alpha = 0.14f))
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text(tag, fontSize = 10.sp, color = TealAccent, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+                if (!currentMedia.ocrText.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(CharcoalDarkest)
+                            .padding(10.dp)
+                    ) {
+                        Column {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Extracted Text (Offline OCR)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TealAccent
+                                )
+                                TextButton(
+                                    onClick = {
+                                        clipboardManager.setText(AnnotatedString(currentMedia.ocrText))
+                                        android.widget.Toast.makeText(viewerContext, "OCR text copied", android.widget.Toast.LENGTH_SHORT).show()
+                                    }
+                                ) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy OCR", tint = TealAccent, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Copy", fontSize = 11.sp, color = TealAccent)
+                                }
+                            }
+                            Text(
+                                text = currentMedia.ocrText,
+                                fontSize = 11.sp,
+                                color = TextSecondary,
+                                lineHeight = 16.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 96.dp)
+                                    .verticalScroll(rememberScrollState())
+                            )
+                        }
+                    }
+                }
             }
         }
     }

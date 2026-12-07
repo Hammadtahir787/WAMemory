@@ -5,7 +5,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.wamemory.app.WAMemoryApplication
 import com.wamemory.app.data.backup.BackupMetadata
+import com.wamemory.app.data.local.dao.AiIndexingStats
+import com.wamemory.app.data.local.dao.AiMediaStats
 import com.wamemory.app.data.local.dao.MediaStorageSummary
+import com.wamemory.app.data.local.dao.SmartVaultStats
+import com.wamemory.app.data.local.dao.VaultStorageBreakdown
 import com.wamemory.app.data.repository.AppSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -32,6 +36,20 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             SharingStarted.WhileSubscribed(5000),
             MediaStorageSummary(0, 0L, 0, 0L, 0, 0L, 0, 0L, 0, 0L)
         )
+
+    val aiMediaStats: StateFlow<AiMediaStats> = mediaRepo.aiMediaStats
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AiMediaStats())
+
+    val aiEmbeddingStats: StateFlow<AiIndexingStats> = app.database.embeddingDao()
+        .observeIndexingStats()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AiIndexingStats())
+
+    val smartVaultStats: StateFlow<SmartVaultStats> = app.database.smartVaultDao()
+        .observeSmartVaultStats()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SmartVaultStats())
+
+    val vaultStorageBreakdown: StateFlow<VaultStorageBreakdown> = mediaRepo.vaultStorageBreakdown
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStorageBreakdown())
 
     private val _backupOpState = MutableStateFlow<String?>(null)
     val backupOpState: StateFlow<String?> = _backupOpState.asStateFlow()
@@ -61,6 +79,42 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun toggleInstagramCapture(enabled: Boolean) {
         settingsRepo.setInstagramCaptureEnabled(enabled)
+    }
+
+    fun toggleCallLogCapture(enabled: Boolean) {
+        settingsRepo.setCallLogCaptureEnabled(enabled)
+    }
+
+    fun toggleAiMediaOcr(enabled: Boolean) {
+        settingsRepo.setAiMediaOcrEnabled(enabled)
+        if (enabled) runAiIndexingNow()
+    }
+
+    fun toggleAiSemanticSearch(enabled: Boolean) {
+        settingsRepo.setAiSemanticSearchEnabled(enabled)
+        if (enabled) runAiIndexingNow()
+    }
+
+    fun toggleAiSmartVault(enabled: Boolean) {
+        settingsRepo.setAiSmartVaultEnabled(enabled)
+        if (enabled) runAiIndexingNow()
+    }
+
+    fun toggleAiBackfillChargingOnly(enabled: Boolean) {
+        settingsRepo.setAiBackfillWhileChargingOnly(enabled)
+    }
+
+    fun runAiIndexingNow() {
+        com.wamemory.app.worker.AiIndexingWorker.enqueueIncremental(
+            context = app,
+            delaySeconds = 0L,
+            forceFull = true,
+            requiresCharging = false
+        )
+    }
+
+    fun runAutoCleanupNow() {
+        com.wamemory.app.worker.AutoCleanupWorker.runNow(app)
     }
 
     fun setOnboardingCompleted() {
@@ -102,22 +156,44 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun clearAllMessages() {
+    fun clearAllMessages(onComplete: () -> Unit = {}) {
         viewModelScope.launch {
-            notificationRepo.clearHistory()
+            _isBusy.value = true
+            try {
+                notificationRepo.clearHistory()
+                app.bookmarkRepository.removeOrphanedBookmarks()
+            } finally {
+                _isBusy.value = false
+                onComplete()
+            }
         }
     }
 
-    fun clearAllMedia() {
+    fun clearAllMedia(onComplete: (Int) -> Unit = {}) {
         viewModelScope.launch {
-            mediaRepo.clearAllMedia()
+            _isBusy.value = true
+            var deleted = 0
+            try {
+                deleted = mediaRepo.clearAllMedia()
+                app.bookmarkRepository.removeOrphanedBookmarks()
+            } finally {
+                _isBusy.value = false
+                onComplete(deleted)
+            }
         }
     }
 
-    fun clearFullArchive() {
+    fun clearFullArchive(onComplete: () -> Unit = {}) {
         viewModelScope.launch {
-            notificationRepo.clearHistory()
-            mediaRepo.clearAllMedia()
+            _isBusy.value = true
+            try {
+                notificationRepo.clearHistory()
+                mediaRepo.clearAllMedia()
+                app.bookmarkRepository.removeOrphanedBookmarks()
+            } finally {
+                _isBusy.value = false
+                onComplete()
+            }
         }
     }
 }

@@ -4,17 +4,29 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.paging.PagingData
+import androidx.paging.cachedIn
 import com.wamemory.app.WAMemoryApplication
+import com.wamemory.app.ai.PerceptualHashAnalyzer
+import com.wamemory.app.data.local.dao.AiMediaStats
 import com.wamemory.app.data.local.dao.MediaStorageSummary
+import com.wamemory.app.data.local.dao.VaultStorageBreakdown
 import com.wamemory.app.data.local.entity.FolderSubscriptionEntity
 import com.wamemory.app.data.local.entity.BookmarkEntity
 import com.wamemory.app.data.local.entity.MediaFileEntity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -25,7 +37,7 @@ enum class MediaSortOrder(val displayName: String) {
     NAME_ASC("Name (A-Z)")
 }
 
-@OptIn(ExperimentalCoroutinesApi::class)
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class MediaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as WAMemoryApplication
@@ -44,12 +56,36 @@ class MediaViewModel(application: Application) : AndroidViewModel(application) {
     val storageSummary: StateFlow<MediaStorageSummary?> = mediaRepo.storageSummary
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
+    val vaultStorageBreakdown: StateFlow<VaultStorageBreakdown> = mediaRepo.vaultStorageBreakdown
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStorageBreakdown())
+
+    val aiMediaStats: StateFlow<AiMediaStats> = mediaRepo.aiMediaStats
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AiMediaStats())
+
     val folderSubscriptions: StateFlow<List<FolderSubscriptionEntity>> = mediaRepo.folderSubscriptions
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val bookmarkedMediaIds: StateFlow<Set<Long>> = bookmarkRepo
         .bookmarkedIds(BookmarkEntity.TYPE_MEDIA)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+
+    private val debouncedMediaSearchQuery: Flow<String> = _searchQuery
+        .debounce { query -> if (query.isBlank()) 0L else 180L }
+        .distinctUntilChanged()
+
+    val pagedMedia: Flow<PagingData<MediaFileEntity>> = combine(
+        _selectedTab,
+        debouncedMediaSearchQuery,
+        _sortOrder
+    ) { tab, query, sort ->
+        Triple(if (tab == "ALL") null else tab, query, sort.name)
+    }.flatMapLatest { (mediaType, query, sortOrderName) ->
+        mediaRepo.getMediaPaged(
+            mediaType = mediaType,
+            query = query,
+            sortOrder = sortOrderName
+        )
+    }.cachedIn(viewModelScope)
 
     val mediaList: StateFlow<List<MediaFileEntity>> = combine(
         mediaRepo.allMedia,
@@ -77,7 +113,8 @@ class MediaViewModel(application: Application) : AndroidViewModel(application) {
             MediaSortOrder.SIZE_DESC -> list.sortedByDescending { it.fileSizeBytes }
             MediaSortOrder.NAME_ASC -> list.sortedBy { it.fileName.lowercase() }
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
@@ -157,6 +194,9 @@ class MediaViewModel(application: Application) : AndroidViewModel(application) {
                     diag?.hasVideoOnlyFolderSubscription == true -> "Scan finished: Subscription is scoped to 'WhatsApp Video'. Connect 'WhatsApp Images' to archive photos."
                     else -> "Scan complete: All files up to date (Photos: $totalImgs)"
                 }
+                if (app.settingsRepository.settings.value.isAiMediaOcrEnabled) {
+                    com.wamemory.app.worker.AiIndexingWorker.enqueueIncremental(app, delaySeconds = 1L)
+                }
             } catch (e: Exception) {
                 _scanFeedbackMessage.value = "Scan encountered an issue: ${e.message}"
             } finally {
@@ -181,6 +221,16 @@ class MediaViewModel(application: Application) : AndroidViewModel(application) {
     fun setMediaBookmarked(mediaId: Long, bookmarked: Boolean) {
         viewModelScope.launch {
             bookmarkRepo.setBookmarked(BookmarkEntity.TYPE_MEDIA, mediaId, bookmarked)
+        }
+    }
+
+    fun toggleMediaProtected(mediaId: Long, protect: Boolean, onDone: (MediaFileEntity?) -> Unit = {}) {
+        viewModelScope.launch {
+            val updated = app.vaultManager.toggleMediaProtected(mediaId, protect)
+            if (updated != null && _selectedMediaForDetails.value?.id == mediaId) {
+                _selectedMediaForDetails.value = updated
+            }
+            onDone(updated)
         }
     }
 
@@ -236,5 +286,49 @@ class MediaViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun findPlayableVideo(timestamp: Long, conversationTitle: String? = null): String? {
         return mediaRepo.findPlayableVideoForNotification(timestamp, conversationTitle)
+    }
+
+    data class MediaCleanupData(
+        val duplicateGroups: List<List<MediaFileEntity>> = emptyList(),
+        val blurryImages: List<MediaFileEntity> = emptyList()
+    )
+
+    private val _cleanupData = MutableStateFlow(MediaCleanupData())
+    val cleanupData: StateFlow<MediaCleanupData> = _cleanupData.asStateFlow()
+
+    private val _isLoadingCleanup = MutableStateFlow(false)
+    val isLoadingCleanup: StateFlow<Boolean> = _isLoadingCleanup.asStateFlow()
+
+    fun loadCleanupCandidates() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isLoadingCleanup.value = true
+            try {
+                val mediaDao = app.database.mediaDao()
+                val hashed = mediaDao.getAllImageHashes()
+                val dupGroups = PerceptualHashAnalyzer.groupNearDuplicates(
+                    items = hashed,
+                    hashSelector = { it.perceptualHash },
+                    maxHamming = PerceptualHashAnalyzer.DEFAULT_DUPLICATE_HAMMING_THRESHOLD
+                )
+                val blurry = mediaDao.getBlurryImages(PerceptualHashAnalyzer.DEFAULT_BLUR_THRESHOLD)
+                _cleanupData.value = MediaCleanupData(
+                    duplicateGroups = dupGroups,
+                    blurryImages = blurry
+                )
+            } finally {
+                _isLoadingCleanup.value = false
+            }
+        }
+    }
+
+    fun deleteCleanupBatch(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            ids.forEach { id ->
+                bookmarkRepo.setBookmarked(BookmarkEntity.TYPE_MEDIA, id, false)
+            }
+            mediaRepo.deleteMediaBatch(ids)
+            loadCleanupCandidates()
+        }
     }
 }

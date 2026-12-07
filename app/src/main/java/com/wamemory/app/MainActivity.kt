@@ -31,7 +31,6 @@ import com.wamemory.app.ui.theme.WAMemoryTheme
 class MainActivity : FragmentActivity() {
 
     private var isAuthenticatedInSession by mutableStateOf(false)
-    private var isLaunchAnimationComplete by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -43,28 +42,23 @@ class MainActivity : FragmentActivity() {
             val settings by settingsFlow.collectAsState()
             val navController = rememberNavController()
 
+            LaunchedEffect(settings.isBiometricEnabled) {
+                if (settings.isBiometricEnabled && !isAuthenticatedInSession) {
+                    triggerBiometricPrompt()
+                }
+            }
+
             WAMemoryTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = CharcoalDarkest
                 ) {
-                    if (!isLaunchAnimationComplete) {
-                        LaunchLoader()
-                        LaunchedEffect(Unit) {
-                            kotlinx.coroutines.delay(2_000)
-                            isLaunchAnimationComplete = true
-                            if (settings.isBiometricEnabled && !isAuthenticatedInSession) {
-                                triggerBiometricPrompt()
-                            }
-                        }
-                    } else {
-                        WAMemoryContent(
-                            settings = settings,
-                            isAuthenticated = isAuthenticatedInSession,
-                            onUnlock = { triggerBiometricPrompt() },
-                            navController = navController
-                        )
-                    }
+                    WAMemoryContent(
+                        settings = settings,
+                        isAuthenticated = isAuthenticatedInSession,
+                        onUnlock = { triggerBiometricPrompt() },
+                        navController = navController
+                    )
                 }
             }
         }
@@ -73,7 +67,7 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         val app = application as? WAMemoryApplication ?: return
-        if (isLaunchAnimationComplete && app.settingsRepository.settings.value.isBiometricEnabled && !isAuthenticatedInSession) {
+        if (app.settingsRepository.settings.value.isBiometricEnabled && !isAuthenticatedInSession) {
             triggerBiometricPrompt()
         }
         com.wamemory.app.service.WhatsAppNotificationListenerService.ensureListenerBound(this)

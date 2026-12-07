@@ -36,8 +36,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             MediaStorageSummary(0, 0L, 0, 0L, 0, 0L, 0, 0L, 0, 0L)
         )
 
-    val recentConversations: StateFlow<List<ConversationSummary>> = notificationRepo.conversationSummaries
-        .map { it.take(5) }
+    val recentConversations: StateFlow<List<ConversationSummary>> = notificationRepo.getRecentConversations(5)
         .stateIn(
             viewModelScope,
             SharingStarted.WhileSubscribed(5000),
@@ -68,12 +67,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         checkPermission()
-        // Synchronize and index any existing notification media so counters reflect local storage immediately
-        viewModelScope.launch {
-            try {
-                mediaRepo.syncAndRecalculateMedia()
-            } catch (_: Exception) {}
-        }
     }
 
     fun checkPermission() {

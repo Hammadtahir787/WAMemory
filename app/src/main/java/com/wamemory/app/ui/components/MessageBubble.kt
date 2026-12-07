@@ -7,9 +7,11 @@ import android.widget.Toast
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -34,14 +37,19 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.automirrored.filled.PhoneMissed
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.automirrored.filled.StickyNote2
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,32 +82,38 @@ import com.wamemory.app.ui.theme.TextMuted
 import com.wamemory.app.ui.theme.TextPrimary
 import com.wamemory.app.ui.theme.TextSecondary
 import com.wamemory.app.ui.theme.WhatsAppGreen
+import com.wamemory.app.util.DateFormatters
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 import android.net.Uri
 import com.wamemory.app.data.local.entity.MediaFileEntity
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MessageBubble(
     message: NotificationMessageEntity,
     onDelete: (Long) -> Unit,
     isBookmarked: Boolean = false,
     onBookmarkChange: (Boolean) -> Unit = {},
+    isProtected: Boolean = message.isProtected,
+    onProtectChange: ((Boolean) -> Unit)? = null,
     onViewImage: ((NotificationMessageEntity, File?) -> Unit)? = null,
     onPlayVideo: ((NotificationMessageEntity, File?) -> Unit)? = null,
+    onPlayAudio: ((NotificationMessageEntity, File?) -> Unit)? = null,
     isHighlighted: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var showOriginalEdit by remember { mutableStateOf(false) }
+    var showContextDialog by remember { mutableStateOf(false) }
 
     val formattedTime = remember(message.timestamp) {
-        val sdf = SimpleDateFormat("h:mm a", Locale.getDefault())
-        sdf.format(Date(message.timestamp))
+        DateFormatters.formatTime12h(message.timestamp)
     }
+
+    val isViewOnceMessage = message.isViewOnce ||
+        message.messageText.contains("①") ||
+        message.messageText.contains("view once", ignoreCase = true)
 
     val isSelf = remember(message.senderName) {
         message.senderName.equals("You", ignoreCase = true) ||
@@ -107,13 +121,15 @@ fun MessageBubble(
     }
 
     val isDeletedNotice = message.status == NotificationMessageEntity.STATUS_DELETED_NOTICE
+    val isCallLog = NotificationMessageEntity.isCallLog(message.status)
+    val isMissedCall = isCallLog && NotificationMessageEntity.isMissedCallText(message.messageText)
+    val isVideoCall = isCallLog && message.messageText.contains("video", ignoreCase = true)
 
     val thumbnailFile = remember(message.thumbnailPath) {
         if (!message.thumbnailPath.isNullOrBlank()) {
             val f = File(message.thumbnailPath)
             if (f.exists() && f.length() > 0L) {
-                val name = f.name.lowercase()
-                if (name.endsWith("_icon.webp") || name.endsWith("_large_icon_big.webp")) {
+                if (com.wamemory.app.util.NotificationMediaExtractor.isAvatarOrDpPath(f.name)) {
                     try { f.delete() } catch (_: Exception) {}
                     null
                 } else f
@@ -132,19 +148,30 @@ fun MessageBubble(
 
     val bubbleBackground = when {
         isDeletedNotice -> StatusDeletedBg
+        isMissedCall -> Color(0xFF2B181A)
+        isCallLog -> Color(0xFF142426)
         isSelf -> Color(0xFF162B1F)
         else -> CharcoalSurface
     }
 
     val bubbleBorder = when {
         isHighlighted -> WhatsAppGreen
+        isProtected -> com.wamemory.app.ui.theme.AiTeal.copy(alpha = 0.55f)
         isDeletedNotice -> StatusDeletedNotice.copy(alpha = 0.35f)
+        isMissedCall -> StatusDeletedNotice.copy(alpha = 0.45f)
+        isCallLog -> Color(0xFF14B8A6).copy(alpha = 0.45f)
         isSelf -> Color(0xFF23442E)
         else -> CharcoalBorder
     }
 
     val borderWidth = if (isHighlighted) 2.dp else 1.dp
-    val messageRoleText = if (isSelf) "Sent by you" else if (message.isGroup) "From ${message.senderName}" else "Received"
+    val messageRoleText = when {
+        isCallLog && isMissedCall -> "Missed Call"
+        isCallLog -> if (isVideoCall) "Video Call" else "Voice Call"
+        isSelf -> "Sent by you"
+        message.isGroup -> "From ${message.senderName}"
+        else -> "Received"
+    }
 
     Box(
         modifier = modifier
@@ -158,6 +185,10 @@ fun MessageBubble(
                 .clip(bubbleShape)
                 .background(bubbleBackground)
                 .border(borderWidth, bubbleBorder, bubbleShape)
+                .combinedClickable(
+                    onClick = {},
+                    onLongClick = { showContextDialog = true }
+                )
                 .animateContentSize(
                     animationSpec = spring(
                         dampingRatio = 0.82f,
@@ -187,30 +218,78 @@ fun MessageBubble(
                     )
                 }
 
-                if (isDeletedNotice) {
-                    StatusBadge(status = message.status)
-                } else if (message.isEdited) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(StatusEdited.copy(alpha = 0.15f))
-                            .border(0.5.dp, StatusEdited.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(5.dp)
-                                    .clip(CircleShape)
-                                    .background(StatusEdited)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isProtected) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(com.wamemory.app.ui.theme.AiTeal.copy(alpha = 0.16f))
+                                .border(0.5.dp, com.wamemory.app.ui.theme.AiTeal.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = "Protected in Vault",
+                                    tint = com.wamemory.app.ui.theme.AiTeal,
+                                    modifier = Modifier.size(10.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "Vault",
+                                    color = com.wamemory.app.ui.theme.AiTeal,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+
+                    if (isViewOnceMessage) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color(0xFFF59E0B).copy(alpha = 0.16f))
+                                .border(0.5.dp, Color(0xFFF59E0B).copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
                             Text(
-                                text = "Edited",
-                                color = StatusEdited,
-                                fontSize = 10.5.sp,
+                                text = "View Once Notification",
+                                color = Color(0xFFF59E0B),
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
+                        }
+                    }
+
+                    if (isDeletedNotice || isCallLog) {
+                        StatusBadge(status = message.status)
+                    } else if (message.isEdited) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(StatusEdited.copy(alpha = 0.15f))
+                                .border(0.5.dp, StatusEdited.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(5.dp)
+                                        .clip(CircleShape)
+                                        .background(StatusEdited)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Edited",
+                                    color = StatusEdited,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
@@ -220,18 +299,23 @@ fun MessageBubble(
 
             // Thumbnail / Media Preview with accessible description
             if (message.mediaTypeHint != null && message.mediaTypeHint != NotificationMessageEntity.MEDIA_HINT_NONE) {
-                if (isAudioHint && thumbnailFile != null) {
-                    val audioEntity = remember(thumbnailFile) {
+                val playableAudioFile = if (isAudioHint && thumbnailFile != null &&
+                    com.wamemory.app.util.NotificationMediaExtractor.isPlayableAudioPath(thumbnailFile.name)
+                ) {
+                    thumbnailFile
+                } else null
+                if (isAudioHint && playableAudioFile != null) {
+                    val audioEntity = remember(playableAudioFile) {
                         MediaFileEntity(
                             id = 0L,
-                            uriString = Uri.fromFile(thumbnailFile).toString(),
-                            fileName = thumbnailFile.name,
+                            uriString = Uri.fromFile(playableAudioFile).toString(),
+                            fileName = playableAudioFile.name,
                             mimeType = "audio/*",
-                            fileSizeBytes = thumbnailFile.length(),
-                            dateAddedMillis = thumbnailFile.lastModified(),
+                            fileSizeBytes = playableAudioFile.length(),
+                            dateAddedMillis = playableAudioFile.lastModified(),
                             mediaType = MediaFileEntity.TYPE_AUDIO,
                             isArchivedToPrivate = true,
-                            privateStoragePath = thumbnailFile.absolutePath,
+                            privateStoragePath = playableAudioFile.absolutePath,
                             checksumSha256 = ""
                         )
                     }
@@ -242,7 +326,7 @@ fun MessageBubble(
                             .padding(vertical = 4.dp)
                     )
                     Spacer(modifier = Modifier.height(6.dp))
-                } else if (thumbnailFile != null) {
+                } else if (!isAudioHint && thumbnailFile != null) {
                     val isVideo = message.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_VIDEO
                     val imageRequest = remember(thumbnailFile, message.id) {
                         coil.request.ImageRequest.Builder(context)
@@ -286,7 +370,11 @@ fun MessageBubble(
                                 }
                             },
                             error = {
-                                MediaUnavailableTag(hint = message.mediaTypeHint, messageText = message.messageText)
+                                MediaUnavailableTag(
+                                    hint = message.mediaTypeHint,
+                                    messageText = message.messageText,
+                                    isViewOnce = isViewOnceMessage
+                                )
                             }
                         )
 
@@ -314,9 +402,12 @@ fun MessageBubble(
                     MediaUnavailableTag(
                         hint = message.mediaTypeHint,
                         messageText = message.messageText,
+                        isViewOnce = isViewOnceMessage,
                         onClick = when (message.mediaTypeHint) {
-                            NotificationMessageEntity.MEDIA_HINT_VIDEO -> { { onPlayVideo?.invoke(message, null) } }
-                            NotificationMessageEntity.MEDIA_HINT_PHOTO -> { { onViewImage?.invoke(message, null) } }
+                            NotificationMessageEntity.MEDIA_HINT_VIDEO -> onPlayVideo?.let { cb -> { cb(message, null) } }
+                            NotificationMessageEntity.MEDIA_HINT_PHOTO -> onViewImage?.let { cb -> { cb(message, null) } }
+                            NotificationMessageEntity.MEDIA_HINT_VOICE,
+                            NotificationMessageEntity.MEDIA_HINT_AUDIO -> onPlayAudio?.let { cb -> { cb(message, null) } }
                             else -> null
                         }
                     )
@@ -324,7 +415,7 @@ fun MessageBubble(
                 }
             }
 
-            // Message text (muted text, small trash icon for deleted notices)
+            // Message text (muted text with trash icon for deleted notices, call icon for call logs)
             if (isDeletedNotice) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -344,6 +435,42 @@ fun MessageBubble(
                         fontStyle = FontStyle.Italic,
                         lineHeight = 20.sp
                     )
+                }
+            } else if (isCallLog) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(vertical = 2.dp)
+                ) {
+                    val callTint = if (isMissedCall) StatusDeletedNotice else Color(0xFF14B8A6)
+                    val callIcon = when {
+                        isMissedCall -> Icons.AutoMirrored.Filled.PhoneMissed
+                        isVideoCall -> Icons.Default.Videocam
+                        else -> Icons.Default.Call
+                    }
+                    Icon(
+                        imageVector = callIcon,
+                        contentDescription = if (isMissedCall) "Missed call" else "Call log",
+                        tint = callTint,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column {
+                        if (message.isGroup && message.senderName != message.conversationTitle) {
+                            Text(
+                                text = message.senderName,
+                                color = TextSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        Text(
+                            text = message.messageText,
+                            color = if (isMissedCall) StatusDeletedNotice else TextPrimary,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            lineHeight = 20.sp
+                        )
+                    }
                 }
             } else {
                 Text(
@@ -442,6 +569,20 @@ fun MessageBubble(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onProtectChange != null) {
+                        IconButton(
+                            onClick = { onProtectChange(!isProtected) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isProtected) Icons.Default.Lock else Icons.Outlined.LockOpen,
+                                contentDescription = if (isProtected) "Remove Keep Forever protection" else "Keep Forever in Vault",
+                                tint = if (isProtected) com.wamemory.app.ui.theme.AiTeal else TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+
                     IconButton(
                         onClick = { onBookmarkChange(!isBookmarked) },
                         modifier = Modifier.size(48.dp)
@@ -488,13 +629,111 @@ fun MessageBubble(
             }
         }
     }
+
+    if (showContextDialog) {
+        AlertDialog(
+            onDismissRequest = { showContextDialog = false },
+            containerColor = CharcoalSurface,
+            title = {
+                Text(
+                    text = if (isAudioHint) "Voice Note Options" else "Message Options",
+                    color = TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (onProtectChange != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(CharcoalSurfaceVariant)
+                                .clickable {
+                                    onProtectChange(!isProtected)
+                                    showContextDialog = false
+                                }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (isProtected) Icons.Outlined.LockOpen else Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = com.wamemory.app.ui.theme.AiTeal,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = if (isProtected) "Remove from Vault (Allow Auto-Cleanup)" else "Keep Forever (Protect in Vault)",
+                                color = TextPrimary,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(CharcoalSurfaceVariant)
+                            .clickable {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val clip = ClipData.newPlainText("WAMemory message", message.messageText)
+                                clipboard.setPrimaryClip(clip)
+                                Toast.makeText(context, "Copied message to clipboard", Toast.LENGTH_SHORT).show()
+                                showContextDialog = false
+                            }
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text("Copy Text", color = TextPrimary, fontSize = 13.5.sp)
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(StatusDeletedBg)
+                            .clickable {
+                                showContextDialog = false
+                                onDelete(message.id)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, tint = StatusDeletedNotice, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text("Delete Message", color = StatusDeletedNotice, fontSize = 13.5.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showContextDialog = false }) {
+                    Text("Close", color = TextSecondary)
+                }
+            },
+            shape = RoundedCornerShape(14.dp)
+        )
+    }
 }
 
 @Composable
-private fun MediaUnavailableTag(hint: String, messageText: String = "", onClick: (() -> Unit)? = null) {
-    val isViewOnce = messageText.contains("①") || messageText.contains("view once", ignoreCase = true)
+private fun MediaUnavailableTag(
+    hint: String,
+    messageText: String = "",
+    isViewOnce: Boolean = false,
+    onClick: (() -> Unit)? = null
+) {
+    val effectiveViewOnce = isViewOnce || messageText.contains("①") || messageText.contains("view once", ignoreCase = true)
     val (label, icon) = when {
-        isViewOnce -> Pair("View Once Photo (no notification preview)", Icons.Default.VisibilityOff)
+        effectiveViewOnce -> Pair(
+            if (onClick != null) "View Once Notification (tap to check preview)" else "View Once Notification (preview unavailable)",
+            Icons.Default.VisibilityOff
+        )
         hint == NotificationMessageEntity.MEDIA_HINT_PHOTO -> Pair(
             if (onClick != null) "Photo attachment (tap to view)" else "Photo attachment",
             Icons.Default.Image
@@ -505,20 +744,23 @@ private fun MediaUnavailableTag(hint: String, messageText: String = "", onClick:
             Pair(if (onClick != null) "$baseName attachment (tap to play)" else "$baseName attachment", Icons.Default.Videocam)
         }
         hint == NotificationMessageEntity.MEDIA_HINT_VOICE ||
-        hint == NotificationMessageEntity.MEDIA_HINT_AUDIO -> Pair("Audio or voice note", Icons.Default.Mic)
+        hint == NotificationMessageEntity.MEDIA_HINT_AUDIO -> Pair(
+            if (onClick != null) "Audio or voice note (tap to play)" else "Audio or voice note",
+            Icons.Default.Mic
+        )
         hint == NotificationMessageEntity.MEDIA_HINT_STICKER -> Pair("Sticker attachment", Icons.AutoMirrored.Filled.StickyNote2)
         hint == NotificationMessageEntity.MEDIA_HINT_DOCUMENT -> Pair("Document attachment", Icons.Default.BrokenImage)
         else -> Pair("Media attachment", Icons.Default.BrokenImage)
     }
 
     val tagBorder = when {
-        isViewOnce -> Color(0xFFF59E0B).copy(alpha = 0.5f)
+        effectiveViewOnce -> Color(0xFFF59E0B).copy(alpha = 0.5f)
         onClick != null -> WhatsAppGreen.copy(alpha = 0.5f)
         else -> CharcoalBorder
     }
 
     val tagTint = when {
-        isViewOnce -> Color(0xFFF59E0B)
+        effectiveViewOnce -> Color(0xFFF59E0B)
         onClick != null -> WhatsAppGreen
         else -> TextSecondary
     }
@@ -546,8 +788,8 @@ private fun MediaUnavailableTag(hint: String, messageText: String = "", onClick:
         Text(
             text = label,
             fontSize = 12.sp,
-            color = if (isViewOnce) Color(0xFFF59E0B) else if (onClick != null) TextPrimary else TextSecondary,
-            fontWeight = if (onClick != null || isViewOnce) FontWeight.Medium else FontWeight.Normal
+            color = if (effectiveViewOnce) Color(0xFFF59E0B) else if (onClick != null) TextPrimary else TextSecondary,
+            fontWeight = if (onClick != null || effectiveViewOnce) FontWeight.Medium else FontWeight.Normal
         )
     }
 }

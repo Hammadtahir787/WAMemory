@@ -61,7 +61,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.SubcomposeAsyncImage
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wamemory.app.data.local.dao.ConversationSummary
 import com.wamemory.app.data.local.entity.NotificationMessageEntity
 import com.wamemory.app.ui.theme.CharcoalBorder
@@ -74,9 +74,7 @@ import com.wamemory.app.ui.theme.TextSecondary
 import com.wamemory.app.ui.theme.WhatsAppBusinessTeal
 import com.wamemory.app.ui.theme.WhatsAppGreen
 import com.wamemory.app.util.AvatarHelper
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import com.wamemory.app.util.DateFormatters
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -87,15 +85,8 @@ fun ConversationItem(
     modifier: Modifier = Modifier
 ) {
     val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val pressScale by animateFloatAsState(
-        targetValue = if (isPressed) 0.985f else 1f,
-        animationSpec = spring(stiffness = 700f, dampingRatio = 0.78f),
-        label = "conversation row press"
-    )
     val formattedTime = remember(conversation.latestTimestamp) {
-        val sdf = SimpleDateFormat("h:mm a", Locale.getDefault())
-        sdf.format(Date(conversation.latestTimestamp))
+        DateFormatters.formatTime12h(conversation.latestTimestamp)
     }
 
     val firstLetter = remember(conversation.conversationTitle) {
@@ -115,8 +106,8 @@ fun ConversationItem(
             NotificationMessageEntity.isDeletedNotice(null, conversation.latestMediaTypeHint, rawSnippet)
     }
 
-    val isEdited = remember(conversation.hasEditedMessages, rawSnippet, isDeleted) {
-        !isDeleted && (conversation.hasEditedMessages || rawSnippet.contains("edited", ignoreCase = true))
+    val isEdited = remember(conversation.hasEditedMessages, isDeleted) {
+        !isDeleted && conversation.hasEditedMessages
     }
 
     val isPhoto = remember(conversation.latestMediaTypeHint, rawSnippet) {
@@ -177,7 +168,8 @@ fun ConversationItem(
     }
 
     val context = LocalContext.current
-    val avatarFile = remember(conversation.conversationTitle, conversation.packageName, conversation.latestTimestamp) {
+    val avatarVersion by AvatarHelper.avatarVersion.collectAsStateWithLifecycle()
+    val avatarFile = remember(conversation.conversationTitle, conversation.packageName, avatarVersion) {
         AvatarHelper.getAvatarFile(
             context = context,
             conversationTitle = conversation.conversationTitle,
@@ -194,10 +186,6 @@ fun ConversationItem(
             .semantics(mergeDescendants = true) {
                 role = Role.Button
                 contentDescription = accessibleDescription
-            }
-            .graphicsLayer {
-                scaleX = pressScale
-                scaleY = pressScale
             }
             .combinedClickable(
                 interactionSource = interactionSource,
@@ -233,27 +221,14 @@ fun ConversationItem(
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                if (avatarFile != null && avatarFile.exists()) {
-                    val imageRequest = remember(avatarFile.absolutePath, avatarFile.lastModified()) {
-                        coil.request.ImageRequest.Builder(context)
-                            .data(avatarFile)
-                            .memoryCacheKey("${avatarFile.absolutePath}_${avatarFile.lastModified()}")
-                            .diskCacheKey("${avatarFile.absolutePath}_${avatarFile.lastModified()}")
-                            .build()
-                    }
-                    SubcomposeAsyncImage(
-                        model = imageRequest,
-                        contentDescription = "Profile picture for ${conversation.conversationTitle}",
-                        contentScale = ContentScale.Crop,
-                        filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
-                        modifier = Modifier.fillMaxSize(),
-                        error = {
-                            ConversationAvatarFallback(conversation.isGroup, firstLetter)
-                        }
-                    )
-                } else {
-                    ConversationAvatarFallback(conversation.isGroup, firstLetter)
-                }
+                ContactAvatar(
+                    avatarFile = avatarFile,
+                    conversationTitle = conversation.conversationTitle,
+                    isGroup = conversation.isGroup,
+                    firstLetter = firstLetter,
+                    letterFontSizeSp = 17f,
+                    iconSizeDp = 20
+                )
             }
 
             // Official Platform Badge at bottom-right of avatar (20dp, 2dp surface ring)
@@ -411,15 +386,19 @@ fun ConversationItem(
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(WhatsAppGreen)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                            .background(
+                                Brush.horizontalGradient(
+                                    colors = listOf(WhatsAppGreen, com.wamemory.app.ui.theme.AiTeal)
+                                )
+                            )
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = if (conversation.unreadCount > 99) "99+" else "${conversation.unreadCount}",
                             color = CharcoalDarkest,
                             fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.ExtraBold
                         )
                     }
                 }
@@ -436,34 +415,6 @@ fun ConversationItem(
             avatarFile = avatarFile,
             onDismiss = { showAvatarPreview = false },
             onOpenChat = onClick
-        )
-    }
-}
-
-
-
-@Composable
-private fun ConversationAvatarFallback(isGroup: Boolean, firstLetter: String) {
-    if (isGroup) {
-        Icon(
-            imageVector = Icons.Default.Group,
-            contentDescription = null,
-            tint = TextSecondary,
-            modifier = Modifier.size(20.dp)
-        )
-    } else if (firstLetter.isNotBlank()) {
-        Text(
-            text = firstLetter,
-            color = TextPrimary,
-            fontSize = 17.sp,
-            fontWeight = FontWeight.Medium
-        )
-    } else {
-        Icon(
-            imageVector = Icons.Default.Person,
-            contentDescription = null,
-            tint = TextSecondary,
-            modifier = Modifier.size(20.dp)
         )
     }
 }

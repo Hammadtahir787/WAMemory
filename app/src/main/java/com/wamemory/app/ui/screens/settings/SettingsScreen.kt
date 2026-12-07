@@ -2,6 +2,7 @@ package com.wamemory.app.ui.screens.settings
 
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,12 +16,16 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForwardIos
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoDelete
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.Lock
@@ -31,7 +36,10 @@ import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -45,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -55,6 +64,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wamemory.app.data.security.BiometricAuthManager
+import com.wamemory.app.ui.components.formatBytes
+import com.wamemory.app.ui.theme.AiBlue
+import com.wamemory.app.ui.theme.AiTeal
 import com.wamemory.app.ui.theme.CharcoalDarkest
 import com.wamemory.app.ui.theme.CharcoalSurface
 import com.wamemory.app.ui.theme.CharcoalSurfaceVariant
@@ -72,11 +84,65 @@ fun SettingsScreen(
     onNavigateToBackup: () -> Unit,
     onNavigateToTroubleshooting: () -> Unit,
     onNavigateToVault: () -> Unit = {},
+    onNavigateToSmartVault: () -> Unit = {},
+    onNavigateToKeepForeverVault: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val settings by viewModel.settings.collectAsState()
+    val aiMediaStats by viewModel.aiMediaStats.collectAsState()
+    val aiEmbeddingStats by viewModel.aiEmbeddingStats.collectAsState()
+    val smartVaultStats by viewModel.smartVaultStats.collectAsState()
+    val vaultBreakdown by viewModel.vaultStorageBreakdown.collectAsState()
     var showAutoArchiveConfirmDialog by remember { mutableStateOf(false) }
+    var showAutoCleanupConfirmDialog by remember { mutableStateOf(false) }
+
+    if (showAutoCleanupConfirmDialog) {
+        val retLabel = when (settings.retentionDays) {
+            7 -> "7 days"
+            30 -> "30 days"
+            90 -> "90 days"
+            else -> "all time"
+        }
+        AlertDialog(
+            onDismissRequest = { showAutoCleanupConfirmDialog = false },
+            containerColor = CharcoalSurface,
+            title = {
+                Text("Run Auto-Cleanup Now?", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+            },
+            text = {
+                Text(
+                    text = if (settings.retentionDays <= 0) {
+                        "Your retention policy is currently set to Never. Change retention above to 7, 30, or 90 days to enable automatic expiry."
+                    } else {
+                        "This will permanently purge unprotected messages and archived media older than $retLabel.\n\nAll items locked in your Keep Forever Vault (${vaultBreakdown.vaultCount} media files & protected messages in filesDir/vault/) will remain untouched."
+                    },
+                    fontSize = 13.5.sp,
+                    color = TextSecondary,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                if (settings.retentionDays > 0) {
+                    TextButton(
+                        onClick = {
+                            showAutoCleanupConfirmDialog = false
+                            viewModel.runAutoCleanupNow()
+                            Toast.makeText(context, "Auto-cleanup scheduled (Vault items preserved)", Toast.LENGTH_SHORT).show()
+                        }
+                    ) {
+                        Text("Clean Up Now", color = AiTeal, fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAutoCleanupConfirmDialog = false }) {
+                    Text(if (settings.retentionDays > 0) "Cancel" else "OK", color = TextSecondary)
+                }
+            },
+            shape = RoundedCornerShape(14.dp)
+        )
+    }
 
     if (showAutoArchiveConfirmDialog) {
         AlertDialog(
@@ -291,6 +357,29 @@ fun SettingsScreen(
                             colors = SwitchDefaults.colors(checkedThumbColor = InstagramPink, checkedTrackColor = CharcoalSurfaceVariant)
                         )
                     }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.Call, contentDescription = null, tint = TealAccent, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text("Call Log History", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                                Text("WhatsApp, Business & IG calls • No audio recorded", fontSize = 11.sp, color = TextMuted)
+                            }
+                        }
+
+                        Switch(
+                            checked = settings.isCallLogCaptureEnabled,
+                            onCheckedChange = { viewModel.toggleCallLogCapture(it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = TealAccent, checkedTrackColor = CharcoalSurfaceVariant)
+                        )
+                    }
                 }
             }
 
@@ -345,6 +434,314 @@ fun SettingsScreen(
                         subtitle = "Prune old records & manage disk usage",
                         onClick = onNavigateToStorage
                     )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            // Storage & Auto-Cleanup Section (Vault vs Regular & Retention)
+            SectionHeader(title = "Storage & Auto-Cleanup")
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(CharcoalSurface)
+                    .border(1.dp, AiTeal.copy(alpha = 0.2f), RoundedCornerShape(14.dp))
+                    .padding(14.dp)
+            ) {
+                Column {
+                    // Vault Size vs Regular Archive Size breakdown
+                    val totalMediaBytes = (vaultBreakdown.vaultSizeBytes + vaultBreakdown.regularSizeBytes).coerceAtLeast(1L)
+                    val vaultFraction = (vaultBreakdown.vaultSizeBytes.toFloat() / totalMediaBytes.toFloat()).coerceIn(0f, 1f)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("Keep Forever Vault", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = AiTeal)
+                            Text(
+                                "${formatBytes(vaultBreakdown.vaultSizeBytes)} (${vaultBreakdown.vaultCount} files)",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text("Regular Archive", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TextSecondary)
+                            Text(
+                                "${formatBytes(vaultBreakdown.regularSizeBytes)} (${vaultBreakdown.regularCount} files)",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    LinearProgressIndicator(
+                        progress = { vaultFraction },
+                        color = AiTeal,
+                        trackColor = CharcoalSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                    )
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Text("Auto-Cleanup Retention", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                    Text(
+                        "Unprotected messages & media older than this are purged daily",
+                        fontSize = 11.sp,
+                        color = TextMuted
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    val retentionChips = listOf(
+                        7 to "7 Days",
+                        30 to "30 Days",
+                        90 to "90 Days",
+                        0 to "Never"
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        retentionChips.forEach { (days, label) ->
+                            val selected = settings.retentionDays == days
+                            FilterChip(
+                                selected = selected,
+                                onClick = { viewModel.setRetentionDays(days) },
+                                label = {
+                                    Text(
+                                        text = label,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AiTeal.copy(alpha = 0.22f),
+                                    selectedLabelColor = AiTeal,
+                                    containerColor = CharcoalSurfaceVariant,
+                                    labelColor = TextSecondary
+                                )
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingsNavigationRow(
+                        icon = Icons.Default.Lock,
+                        title = "Keep Forever Vault",
+                        subtitle = "Browse protected messages, voice notes & media",
+                        onClick = onNavigateToKeepForeverVault
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Button(
+                        onClick = { showAutoCleanupConfirmDialog = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = CharcoalSurfaceVariant),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.AutoDelete, contentDescription = null, tint = AiTeal, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Clean Up Now", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            // On-Device Offline AI Section
+            SectionHeader(title = "On-Device AI Intelligence (Offline)")
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(CharcoalSurface)
+                    .border(1.dp, AiTeal.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+                    .padding(14.dp)
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = AiTeal, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text("Auto Media OCR & Dedup", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                                Text(
+                                    "ML Kit offline OCR + perceptual cleanup (${aiMediaStats.analyzedImages}/${aiMediaStats.totalImages} indexed)",
+                                    fontSize = 11.sp,
+                                    color = TextMuted
+                                )
+                            }
+                        }
+
+                        Switch(
+                            checked = settings.isAiMediaOcrEnabled,
+                            onCheckedChange = { viewModel.toggleAiMediaOcr(it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = AiTeal, checkedTrackColor = CharcoalSurfaceVariant)
+                        )
+                    }
+                    if (aiMediaStats.totalImages > 0) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val ocrFraction = (aiMediaStats.analyzedImages.toFloat() / aiMediaStats.totalImages.toFloat()).coerceIn(0f, 1f)
+                        LinearProgressIndicator(
+                            progress = { ocrFraction },
+                            color = AiTeal,
+                            trackColor = CharcoalSurfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = WhatsAppGreen, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text("On-Device Semantic Index", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                                Text(
+                                    "Offline Int8 vectors (${aiEmbeddingStats.embeddedMessagesCount}/${aiEmbeddingStats.totalEmbeddableMessages} messages)",
+                                    fontSize = 11.sp,
+                                    color = TextMuted
+                                )
+                            }
+                        }
+
+                        Switch(
+                            checked = settings.isAiSemanticSearchEnabled,
+                            onCheckedChange = { viewModel.toggleAiSemanticSearch(it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = WhatsAppGreen, checkedTrackColor = CharcoalSurfaceVariant)
+                        )
+                    }
+                    if (aiEmbeddingStats.totalEmbeddableMessages > 0) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val vecFraction = (aiEmbeddingStats.embeddedMessagesCount.toFloat() / aiEmbeddingStats.totalEmbeddableMessages.toFloat()).coerceIn(0f, 1f)
+                        LinearProgressIndicator(
+                            progress = { vecFraction },
+                            color = WhatsAppGreen,
+                            trackColor = CharcoalSurfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.Lock, contentDescription = null, tint = TealAccent, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text("Smart Vault Auto-Extraction", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                                Text(
+                                    "IBANs, wallets, links, deadlines (${smartVaultStats.totalEntities} saved)",
+                                    fontSize = 11.sp,
+                                    color = TextMuted
+                                )
+                            }
+                        }
+
+                        Switch(
+                            checked = settings.isAiSmartVaultEnabled,
+                            onCheckedChange = { viewModel.toggleAiSmartVault(it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = TealAccent, checkedTrackColor = CharcoalSurfaceVariant)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.Security, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text("Backfill Only While Charging", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                                Text(
+                                    "Defer background AI indexing until plugged in",
+                                    fontSize = 11.sp,
+                                    color = TextMuted
+                                )
+                            }
+                        }
+
+                        Switch(
+                            checked = settings.isAiBackfillWhileChargingOnly,
+                            onCheckedChange = { viewModel.toggleAiBackfillChargingOnly(it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = TealAccent, checkedTrackColor = CharcoalSurfaceVariant)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(AiTeal.copy(alpha = 0.14f), AiBlue.copy(alpha = 0.08f))
+                                )
+                            )
+                            .border(0.75.dp, AiTeal.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        SettingsNavigationRow(
+                            icon = Icons.Default.AutoAwesome,
+                            title = "Open Smart Vault",
+                            subtitle = "${smartVaultStats.totalEntities} extracted · ${smartVaultStats.upcomingDeadlines} deadlines",
+                            onClick = onNavigateToSmartVault
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Button(
+                        onClick = {
+                            viewModel.runAiIndexingNow()
+                            Toast.makeText(context, "Offline AI indexing started in background", Toast.LENGTH_SHORT).show()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = CharcoalSurfaceVariant),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = AiTeal, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Run AI Indexing Now", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
 

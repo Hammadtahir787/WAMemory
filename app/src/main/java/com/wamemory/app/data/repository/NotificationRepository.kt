@@ -1,14 +1,22 @@
 package com.wamemory.app.data.repository
 
+import androidx.paging.Pager
+import androidx.paging.PagingConfig
+import androidx.paging.PagingData
+import com.wamemory.app.data.local.dao.ConversationDetailStats
+import com.wamemory.app.data.local.dao.ConversationFilterCounts
 import com.wamemory.app.data.local.dao.ConversationSummary
 import com.wamemory.app.data.local.dao.NotificationDao
 import com.wamemory.app.data.local.dao.NotificationStats
 import com.wamemory.app.data.local.entity.NotificationMessageEntity
 import com.wamemory.app.util.AppLog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.Calendar
 
 class NotificationRepository(
@@ -17,31 +25,103 @@ class NotificationRepository(
     private val saveMutex = Mutex()
 
     val conversationSummaries: Flow<List<ConversationSummary>> =
-        notificationDao.getConversationSummaries().map { list ->
-            AppLog.i(
-                TAG,
-                "DIAGNOSTIC: Conversation-list query emitted ${list.size} conversations: " +
-                        list.joinToString("; ") { "convLen=${it.conversationTitle.length}, pkg=${it.packageName}, count=${it.messageCount}, unread=${it.unreadCount}, ts=${it.latestTimestamp}" }
-            )
-            list
-        }
+        notificationDao.getConversationSummaries().flowOn(Dispatchers.IO)
+
+    fun getRecentConversations(limit: Int = 5): Flow<List<ConversationSummary>> =
+        notificationDao.getRecentConversationSummaries(limit).flowOn(Dispatchers.IO)
+
+    fun getConversationFilterCounts(): Flow<ConversationFilterCounts> =
+        notificationDao.getConversationFilterCounts().flowOn(Dispatchers.IO)
+
+    fun getConversationSummariesPaged(
+        filterMode: String,
+        query: String,
+        pinnedKeys: Set<String>
+    ): Flow<PagingData<ConversationSummary>> {
+        val dbKeys = pinnedKeys.flatMap { key ->
+            val parts = key.split('\u0000')
+            if (parts.size == 2) listOf(key, "${parts[0]}|${parts[1]}") else listOf(key)
+        }.ifEmpty { listOf("__NONE__") }
+
+        return Pager(
+            config = PagingConfig(
+                pageSize = 30,
+                prefetchDistance = 10,
+                enablePlaceholders = false
+            ),
+            pagingSourceFactory = {
+                notificationDao.getConversationSummariesPaged(
+                    filterMode = filterMode,
+                    query = query.trim(),
+                    pinnedKeys = dbKeys
+                )
+            }
+        ).flow.flowOn(Dispatchers.IO)
+    }
 
     val allNotifications: Flow<List<NotificationMessageEntity>> =
-        notificationDao.getAllNotifications().map { list ->
-            AppLog.i(TAG, "DIAGNOSTIC: All-notifications query emitted ${list.size} messages")
-            list
+        notificationDao.getAllNotifications().flowOn(Dispatchers.IO)
+
+    fun getMessagesForConversation(
+        conversationTitle: String,
+        packageName: String? = null,
+        conversationId: String = ""
+    ): Flow<List<NotificationMessageEntity>> {
+        return notificationDao.getMessagesByConversation(conversationTitle, packageName, conversationId)
+            .map { list -> list.sortedWith(NotificationMessageEntity.OLDEST_FIRST_COMPARATOR) }
+            .flowOn(Dispatchers.IO)
+    }
+
+    fun getMessagesForConversationPaged(
+        conversationId: String,
+        conversationTitle: String,
+        packageName: String?,
+        filterMode: String,
+        query: String
+    ): Flow<PagingData<NotificationMessageEntity>> {
+        val cleanQuery = query.trim()
+        return Pager(
+            config = PagingConfig(
+                pageSize = 35,
+                initialLoadSize = 50,
+                prefetchDistance = 12,
+                enablePlaceholders = false
+            ),
+            pagingSourceFactory = {
+                if (conversationId.isNotBlank() && filterMode == "ALL" && cleanQuery.isEmpty()) {
+                    notificationDao.getMessagesByConversationIdPaged(conversationId)
+                } else {
+                    notificationDao.getMessagesByConversationPaged(
+                        conversationId = conversationId,
+                        conversationTitle = conversationTitle,
+                        packageName = packageName,
+                        filterMode = filterMode,
+                        query = cleanQuery
+                    )
+                }
+            }
+        ).flow.flowOn(Dispatchers.IO)
+    }
+
+    fun getConversationDetailStats(
+        conversationId: String,
+        conversationTitle: String,
+        packageName: String?
+    ): Flow<ConversationDetailStats> =
+        if (conversationId.isNotBlank()) {
+            notificationDao.getConversationDetailStatsById(conversationId).flowOn(Dispatchers.IO)
+        } else {
+            notificationDao.getConversationDetailStats(conversationId, conversationTitle, packageName)
+                .flowOn(Dispatchers.IO)
         }
 
-    fun getMessagesForConversation(conversationTitle: String, packageName: String? = null): Flow<List<NotificationMessageEntity>> {
-        return notificationDao.getMessagesByConversation(conversationTitle, packageName).map { list ->
-            val sorted = list.sortedWith(NotificationMessageEntity.OLDEST_FIRST_COMPARATOR)
-            AppLog.i(
-                TAG,
-                "DIAGNOSTIC: Messages query emitted ${sorted.size} messages for convLen=${conversationTitle.length}, pkg=$packageName: " +
-                        sorted.joinToString("; ") { "id=${it.id}, status=${it.status}, ts=${it.timestamp}, hasTag=${it.notificationTag != null}" }
-            )
-            sorted
-        }
+    suspend fun getMessagePositionDesc(
+        conversationId: String,
+        conversationTitle: String,
+        packageName: String?,
+        targetMessageId: Long
+    ): Int = withContext(Dispatchers.IO) {
+        notificationDao.getMessagePositionDesc(conversationId, conversationTitle, packageName, targetMessageId)
     }
 
     fun getStats(): Flow<NotificationStats> {
@@ -51,7 +131,7 @@ class NotificationRepository(
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
         }
-        return notificationDao.getStats(calendar.timeInMillis)
+        return notificationDao.getStats(calendar.timeInMillis).flowOn(Dispatchers.IO)
     }
 
     fun search(
@@ -71,24 +151,230 @@ class NotificationRepository(
             endTime = endTime,
             isDeleted = isDeleted,
             isEdited = isEdited
-        )
+        ).flowOn(Dispatchers.IO)
     }
 
-    suspend fun saveNotifications(candidates: List<NotificationMessageEntity>): List<Long> = saveMutex.withLock {
-        if (candidates.isEmpty()) return emptyList()
-        val results = mutableListOf<Long>()
-        val batchInserted = mutableListOf<NotificationMessageEntity>()
+    fun searchPaged(
+        query: String,
+        packageName: String? = null,
+        senderName: String? = null,
+        startTime: Long? = null,
+        endTime: Long? = null,
+        isDeleted: Boolean? = null,
+        isEdited: Boolean? = null
+    ): Flow<PagingData<NotificationMessageEntity>> {
+        val cleanQuery = query.trim()
+        val ftsQuery = buildSafeFtsPrefixQuery(cleanQuery)
+        val cleanSender = if (senderName.isNullOrBlank()) null else senderName.trim()
 
-        for ((index, candidate) in candidates.withIndex()) {
-            val isHistoryItem = candidates.size > 1 && index < candidates.size - 1
-            val id = saveSingleCandidateLocked(candidate, isHistoryItem, batchInserted)
-            results.add(id)
+        return Pager(
+            config = PagingConfig(
+                pageSize = 30,
+                prefetchDistance = 10,
+                enablePlaceholders = false
+            ),
+            pagingSourceFactory = {
+                if (ftsQuery != null) {
+                    notificationDao.searchNotificationsFtsPaged(
+                        ftsQuery = ftsQuery,
+                        packageName = packageName,
+                        senderName = cleanSender,
+                        startTime = startTime,
+                        endTime = endTime,
+                        isDeleted = isDeleted,
+                        isEdited = isEdited
+                    )
+                } else {
+                    notificationDao.searchNotificationsPaged(
+                        query = cleanQuery,
+                        packageName = packageName,
+                        senderName = cleanSender,
+                        startTime = startTime,
+                        endTime = endTime,
+                        isDeleted = isDeleted,
+                        isEdited = isEdited
+                    )
+                }
+            }
+        ).flow.flowOn(Dispatchers.IO)
+    }
+
+    /**
+     * Inserts or updates a call log entry under saveMutex on Dispatchers.IO so ongoing call phase
+     * transitions (Incoming -> Ongoing) or Missed Call follow-ups upgrade the same call record cleanly.
+     */
+    suspend fun upsertCallLog(entity: NotificationMessageEntity): Long = withContext(Dispatchers.IO) {
+        saveMutex.withLock {
+            val resolved = alignWithTaggedThread(resolveGenericConversationTitle(entity)).withCaptureFingerprint()
+            val windowMin = (resolved.timestamp - 120_000L).coerceAtLeast(0L)
+            val windowMax = resolved.timestamp + 120_000L
+            val existingRecent = notificationDao.findRecentCallLogInWindow(
+                packageName = resolved.packageName,
+                conversationId = resolved.conversationId,
+                minTime = windowMin,
+                maxTime = windowMax
+            )
+
+            if (existingRecent != null) {
+                val isIncomingMissed = resolved.messageText.contains("missed", ignoreCase = true)
+                val isExistingMissed = existingRecent.messageText.contains("missed", ignoreCase = true)
+                val isExistingUnanswered = existingRecent.messageText.contains("unanswered", ignoreCase = true)
+                val isExistingEndedDuration = existingRecent.messageText.contains("•") && !isIncomingMissed
+                // Same call lifecycle transitioning (Incoming -> Ongoing -> Ended, or Unanswered -> Missed) updates in place
+                val canUpgrade = (!isExistingMissed && (!isExistingEndedDuration || isIncomingMissed)) ||
+                    (isExistingUnanswered && isIncomingMissed)
+                if (canUpgrade && existingRecent.messageText != resolved.messageText) {
+                    val updated = existingRecent.copy(
+                        messageText = resolved.messageText,
+                        timestamp = if (isIncomingMissed) resolved.timestamp else existingRecent.timestamp,
+                        postTimeMillis = resolved.postTimeMillis,
+                        notificationKey = resolved.notificationKey,
+                        notificationId = resolved.notificationId,
+                        notificationTag = resolved.notificationTag ?: existingRecent.notificationTag,
+                        isRead = if (isIncomingMissed) false else existingRecent.isRead,
+                        conversationTitle = resolved.conversationTitle,
+                        conversationId = resolved.conversationId
+                    )
+                    notificationDao.update(updated)
+                    return@withContext updated.id
+                }
+                if (existingRecent.messageText == resolved.messageText) {
+                    return@withContext existingRecent.id
+                }
+            }
+
+            val insertedId = notificationDao.insert(resolved)
+            if (insertedId != -1L) return@withContext insertedId
+            notificationDao.findByCaptureFingerprint(resolved.captureFingerprint)?.id ?: -1L
         }
-        return results
     }
 
-    suspend fun saveNotification(candidate: NotificationMessageEntity): Long = saveMutex.withLock {
-        saveSingleCandidateLocked(candidate, isHistoryItem = false, batchInserted = mutableListOf())
+    /**
+     * Updates an active call entry with final duration / completion state when Android removes the
+     * ongoing call notification.
+     */
+    suspend fun finalizeCallLogDuration(
+        packageName: String,
+        conversationId: String,
+        rowId: Long,
+        startedAtMillis: Long,
+        endedAtMillis: Long,
+        callTypeLabel: String,
+        wasAnswered: Boolean,
+        isOutgoing: Boolean
+    ) = withContext(Dispatchers.IO) {
+        saveMutex.withLock {
+            val existing = (if (rowId > 0L) notificationDao.getById(rowId) else null)
+                ?: notificationDao.findRecentCallLogInWindow(
+                    packageName = packageName,
+                    conversationId = conversationId,
+                    minTime = (startedAtMillis - 120_000L).coerceAtLeast(0L),
+                    maxTime = endedAtMillis + 5_000L
+                )
+                ?: return@withContext
+
+            // If a missed call notification already upgraded this row, keep "Missed ..." intact
+            if (NotificationMessageEntity.isMissedCallText(existing.messageText)) {
+                return@withContext
+            }
+
+            val finalMessage = if (wasAnswered) {
+                val durationMs = (endedAtMillis - startedAtMillis).coerceAtLeast(0L)
+                val directionPrefix = if (isOutgoing) "Outgoing " else ""
+                "$directionPrefix$callTypeLabel • ${formatCallDuration(durationMs)}"
+            } else if (isOutgoing) {
+                "Outgoing ${callTypeLabel.lowercase()} • Unanswered"
+            } else {
+                "Unanswered ${callTypeLabel.lowercase()}"
+            }
+
+            notificationDao.update(existing.copy(messageText = finalMessage))
+        }
+    }
+
+    private fun formatCallDuration(durationMillis: Long): String {
+        val totalSeconds = (durationMillis / 1000L).coerceAtLeast(1L)
+        val hours = totalSeconds / 3600L
+        val minutes = (totalSeconds % 3600L) / 60L
+        val seconds = totalSeconds % 60L
+        return when {
+            hours > 0 -> "${hours}h ${minutes}m"
+            minutes > 0 -> "${minutes}m ${seconds}s"
+            else -> "${seconds}s"
+        }
+    }
+
+    suspend fun getMessageConversationId(id: Long): String? = withContext(Dispatchers.IO) {
+        notificationDao.getById(id)?.conversationId
+    }
+
+    suspend fun saveNotifications(candidates: List<NotificationMessageEntity>): List<Long> = withContext(Dispatchers.IO) {
+        saveMutex.withLock {
+            if (candidates.isEmpty()) return@withContext emptyList()
+            val results = mutableListOf<Long>()
+            val batchInserted = mutableListOf<NotificationMessageEntity>()
+            val incomingBatchKeys = candidates.mapTo(HashSet()) { c ->
+                batchContentKey(c.packageName, c.senderName, c.timestamp, c.messageText)
+            }
+            val preExistingMaxByThread = candidates
+                .map { it.packageName to it.conversationTitle }
+                .distinct()
+                .associateWith { (pkg, title) ->
+                    notificationDao.findLatestMessageInConversation(pkg, title)?.timestamp ?: 0L
+                }
+
+            for ((index, candidate) in candidates.withIndex()) {
+                val isHistoryItem = candidates.size > 1 && index < candidates.size - 1
+                val preExistingMax = preExistingMaxByThread[candidate.packageName to candidate.conversationTitle] ?: 0L
+                val id = saveSingleCandidateLocked(
+                    candidate = candidate,
+                    isHistoryItem = isHistoryItem,
+                    batchInserted = batchInserted,
+                    incomingBatchKeys = incomingBatchKeys,
+                    preExistingMaxTimestamp = preExistingMax
+                )
+                results.add(id)
+            }
+            results
+        }
+    }
+
+    suspend fun saveNotification(candidate: NotificationMessageEntity): Long = withContext(Dispatchers.IO) {
+        saveMutex.withLock {
+            val preExistingMax = notificationDao.findLatestMessageInConversation(
+                candidate.packageName,
+                candidate.conversationTitle
+            )?.timestamp ?: 0L
+            val incomingBatchKeys = setOf(
+                batchContentKey(candidate.packageName, candidate.senderName, candidate.timestamp, candidate.messageText)
+            )
+            saveSingleCandidateLocked(
+                candidate = candidate,
+                isHistoryItem = false,
+                batchInserted = mutableListOf(),
+                incomingBatchKeys = incomingBatchKeys,
+                preExistingMaxTimestamp = preExistingMax
+            )
+        }
+    }
+
+    private fun batchContentKey(
+        packageName: String,
+        senderName: String,
+        timestamp: Long,
+        messageText: String
+    ): String = "${packageName.trim()}|${senderName.trim().lowercase()}|$timestamp|${messageText.trim()}"
+
+    private fun isSummaryLikeKey(entity: NotificationMessageEntity): Boolean {
+        if (!entity.notificationTag.isNullOrBlank()) return false
+        if (entity.notificationId == 0) return true
+        return entity.notificationKey.contains("|0|null|", ignoreCase = true)
+    }
+
+    private fun isSafeThreadTag(packageName: String, tag: String?): Boolean {
+        if (tag.isNullOrBlank()) return false
+        // Instagram notifications can reuse account/channel tags across unrelated threads.
+        return packageName != NotificationMessageEntity.PKG_INSTAGRAM
     }
 
     suspend fun resolveGenericConversationTitle(entity: NotificationMessageEntity): NotificationMessageEntity {
@@ -96,24 +382,45 @@ class NotificationRepository(
             return entity
         }
 
-        // 1. Try resolving using notificationTag (WhatsApp uniquely tags each conversation with a chat hash)
-        val tag = entity.notificationTag?.trim()
-        if (!tag.isNullOrBlank()) {
-            val matchedTitle = notificationDao.findNonGenericConversationByTag(entity.packageName, tag)
-            if (!matchedTitle.isNullOrBlank()) {
-                AppLog.i(TAG, "DIAGNOSTIC: Resolved generic title '${entity.conversationTitle}' to '$matchedTitle' via notificationTag")
-                return entity.copy(
-                    conversationTitle = matchedTitle,
-                    groupTitle = if (entity.isGroup) matchedTitle else null
-                ).withUpdatedFingerprints()
+        val hasLegitSender = !NotificationMessageEntity.isGenericConversationTitle(entity.senderName) &&
+            !com.wamemory.app.service.NotificationParser.isSelfName(entity.senderName) &&
+            !NotificationMessageEntity.isReactionSenderCorruption(entity.senderName)
+
+        // 1. Try resolving using notificationTag only when the package uses per-chat tags and the tag is not shared
+        val rawTag = entity.notificationTag
+        if (!rawTag.isNullOrBlank() && isSafeThreadTag(entity.packageName, rawTag)) {
+            val distinctTagTitles = notificationDao.countDistinctNonGenericTitlesForTag(entity.packageName, rawTag)
+            if (distinctTagTitles <= 1) {
+                val matchedThread = notificationDao.findThreadByNotificationTag(entity.packageName, rawTag)
+                val conflictsWithDmSender = hasLegitSender &&
+                    !entity.isGroup &&
+                    matchedThread != null &&
+                    !matchedThread.isGroup &&
+                    !matchedThread.conversationTitle.equals(entity.senderName, ignoreCase = true)
+                if (matchedThread != null && matchedThread.conversationTitle.isNotBlank() && !conflictsWithDmSender) {
+                    AppLog.i(TAG, "DIAGNOSTIC: Resolved generic title '${entity.conversationTitle}' to '${matchedThread.conversationTitle}' via notificationTag")
+                    return entity.copy(
+                        conversationTitle = matchedThread.conversationTitle,
+                        groupTitle = if (matchedThread.isGroup) matchedThread.conversationTitle else null,
+                        isGroup = matchedThread.isGroup
+                    ).withUpdatedFingerprints()
+                }
             }
         }
 
-        // 2. Try resolving using notificationKey
+        // 2. Try resolving using notificationKey (never for untagged summary keys or keys shared across chats)
         val key = entity.notificationKey.trim()
-        if (key.isNotBlank()) {
+        if (key.isNotBlank() &&
+            !isSummaryLikeKey(entity) &&
+            entity.packageName != NotificationMessageEntity.PKG_INSTAGRAM &&
+            notificationDao.countDistinctNonGenericTitlesForKey(entity.packageName, key) <= 1
+        ) {
             val matchedTitle = notificationDao.findNonGenericConversationByKey(entity.packageName, key)
-            if (!matchedTitle.isNullOrBlank()) {
+            val conflictsWithDmSender = hasLegitSender &&
+                !entity.isGroup &&
+                !matchedTitle.isNullOrBlank() &&
+                !matchedTitle.equals(entity.senderName, ignoreCase = true)
+            if (!matchedTitle.isNullOrBlank() && !conflictsWithDmSender) {
                 AppLog.i(TAG, "DIAGNOSTIC: Resolved generic title '${entity.conversationTitle}' to '$matchedTitle' via notificationKey")
                 return entity.copy(
                     conversationTitle = matchedTitle,
@@ -123,9 +430,7 @@ class NotificationRepository(
         }
 
         // 3. If senderName is a legitimate contact name (not self or generic)
-        if (!NotificationMessageEntity.isGenericConversationTitle(entity.senderName) &&
-            !com.wamemory.app.service.NotificationParser.isSelfName(entity.senderName)
-        ) {
+        if (hasLegitSender) {
             AppLog.i(TAG, "DIAGNOSTIC: Resolved generic title '${entity.conversationTitle}' to sender '${entity.senderName}'")
             return entity.copy(
                 conversationTitle = entity.senderName,
@@ -133,27 +438,52 @@ class NotificationRepository(
             ).withUpdatedFingerprints()
         }
 
-        // 4. For outgoing replies (sender is "You" or conversation is "You"), find the recent active conversation around this time
-        if (com.wamemory.app.service.NotificationParser.isSelfName(entity.senderName) ||
-            com.wamemory.app.service.NotificationParser.isSelfName(entity.conversationTitle)
-        ) {
-            val timeWindow = 10 * 60 * 1000L // 10 minutes
-            val minTime = entity.timestamp - timeWindow
-            val maxTime = entity.timestamp + 60 * 1000L
-            val recentConv = notificationDao.findRecentActiveConversation(entity.packageName, minTime, maxTime)
-            if (!recentConv.isNullOrBlank()) {
-                AppLog.i(TAG, "DIAGNOSTIC: Resolved generic title '${entity.conversationTitle}' for outgoing reply to recent conversation '$recentConv'")
-                return entity.copy(
-                    conversationTitle = recentConv,
-                    groupTitle = if (entity.isGroup) recentConv else null
-                ).withUpdatedFingerprints()
-            }
-        }
-
+        // Never fall back to a time-window guess across unrelated chats for incoming messages,
+        // as doing so causes messages to land in the wrong thread when multiple chats are active.
         return entity
     }
 
+    private suspend fun alignWithTaggedThread(entity: NotificationMessageEntity): NotificationMessageEntity {
+        val rawTag = entity.notificationTag
+        if (rawTag.isNullOrBlank() ||
+            !isSafeThreadTag(entity.packageName, rawTag) ||
+            NotificationMessageEntity.isGenericConversationTitle(entity.conversationTitle)
+        ) {
+            return entity
+        }
+        if (notificationDao.countDistinctNonGenericTitlesForTag(entity.packageName, rawTag) > 1) {
+            return entity
+        }
+        val matched = notificationDao.findThreadByNotificationTag(entity.packageName, rawTag) ?: return entity
+        if (matched.conversationTitle.isBlank() || NotificationMessageEntity.isGenericConversationTitle(matched.conversationTitle)) {
+            return entity
+        }
+        if (matched.conversationTitle == entity.conversationTitle && matched.isGroup == entity.isGroup) {
+            return entity
+        }
+        // Only align casing on the same thread or recover a WhatsApp group child whose group header was omitted;
+        // never overwrite one distinct chat or group thread with a different conversation.
+        val sameTitleCaseDiff = matched.conversationTitle.equals(entity.conversationTitle, ignoreCase = true) &&
+            matched.isGroup == entity.isGroup
+        val missingGroupHeaderChild = !entity.isGroup &&
+            matched.isGroup &&
+            entity.conversationTitle.equals(entity.senderName, ignoreCase = true)
+        if (!sameTitleCaseDiff && !missingGroupHeaderChild) {
+            return entity
+        }
+        return entity.copy(
+            conversationTitle = matched.conversationTitle,
+            groupTitle = if (matched.isGroup) matched.conversationTitle else null,
+            isGroup = matched.isGroup
+        ).withUpdatedFingerprints()
+    }
+
     private fun NotificationMessageEntity.withUpdatedFingerprints(): NotificationMessageEntity {
+        val newConvId = NotificationMessageEntity.generateConversationId(
+            packageName = packageName,
+            isGroup = isGroup,
+            conversationTitle = conversationTitle
+        )
         val newFp = NotificationMessageEntity.generateFingerprint(
             packageName = packageName,
             conversationTitle = conversationTitle,
@@ -174,16 +504,22 @@ class NotificationRepository(
             notificationTag = notificationTag,
             postTimeMillis = postTimeMillis.takeIf { it > 0 } ?: timestamp
         )
-        return copy(fingerprint = newFp, captureFingerprint = newCaptureFp)
+        return copy(
+            conversationId = newConvId,
+            fingerprint = newFp,
+            captureFingerprint = newCaptureFp
+        )
     }
 
     private suspend fun saveSingleCandidateLocked(
         candidate: NotificationMessageEntity,
         isHistoryItem: Boolean,
-        batchInserted: MutableList<NotificationMessageEntity>
+        batchInserted: MutableList<NotificationMessageEntity>,
+        incomingBatchKeys: Set<String> = emptySet(),
+        preExistingMaxTimestamp: Long = 0L
     ): Long {
         try {
-            val resolvedCandidate = resolveGenericConversationTitle(candidate)
+            val resolvedCandidate = alignWithTaggedThread(resolveGenericConversationTitle(candidate))
             val normalizedCandidate = resolvedCandidate.withCaptureFingerprint()
             AppLog.i(
                 TAG,
@@ -328,11 +664,13 @@ class NotificationRepository(
                 if (isCorrelatedDuplicate(existing, candidate)) {
                     AppLog.i(TAG, "DIAGNOSTIC: DB Deduplicated correlated notification -> existing id=${existing.id}")
 
+                    val isInstaPhotoUpgrade = existing.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
+                            existing.messageText.equals("Photo", true) && !candidate.messageText.equals("Photo", true)
                     val candidateIsMoreAuthoritative = (!candidate.notificationTag.isNullOrBlank() && existing.notificationTag.isNullOrBlank()) ||
                             (existing.timestamp == existing.postTimeMillis && candidate.timestamp != candidate.postTimeMillis) ||
-                            (existing.messageText.equals("Photo", true) && !candidate.messageText.equals("Photo", true))
+                            isInstaPhotoUpgrade
 
-                    val upgradedText = if (existing.messageText.equals("Photo", true) && !candidate.messageText.equals("Photo", true)) {
+                    val upgradedText = if (isInstaPhotoUpgrade) {
                         candidate.messageText
                     } else existing.messageText
 
@@ -348,7 +686,8 @@ class NotificationRepository(
                         notificationTag = if (candidateIsMoreAuthoritative) candidate.notificationTag else existing.notificationTag,
                         fingerprint = if (candidateIsMoreAuthoritative) candidate.fingerprint else existing.fingerprint,
                         thumbnailPath = candidate.thumbnailPath ?: existing.thumbnailPath,
-                        mediaTypeHint = upgradedHint
+                        mediaTypeHint = upgradedHint,
+                        isViewOnce = existing.isViewOnce || candidate.isViewOnce
                     )
                     notificationDao.update(upgraded)
                     AppLog.i(TAG, "DIAGNOSTIC: Upgraded record ${existing.id} with authoritative metadata")
@@ -394,7 +733,14 @@ class NotificationRepository(
                 )
                 if (latestExisting != null) {
                     val timeDiff = kotlin.math.abs(candidate.timestamp - latestExisting.timestamp)
-                    if (timeDiff < 20_000L || (latestExisting.postTimeMillis == candidate.postTimeMillis && latestExisting.messageText == candidate.messageText)) {
+                    val bothDistinctAuthoritative = candidate.timestamp > 0 &&
+                        candidate.timestamp != candidate.postTimeMillis &&
+                        latestExisting.timestamp > 0 &&
+                        latestExisting.timestamp != latestExisting.postTimeMillis &&
+                        timeDiff > 1_000L
+                    if (!bothDistinctAuthoritative &&
+                        (timeDiff < 20_000L || (latestExisting.postTimeMillis == candidate.postTimeMillis && latestExisting.messageText == candidate.messageText))
+                    ) {
                         AppLog.i(
                             TAG,
                             "DIAGNOSTIC: DB Deduplicated batch history item -> existing id=${latestExisting.id}"
@@ -408,12 +754,26 @@ class NotificationRepository(
             }
 
             // Step 4: Check for edited message
-            // Real edits in WhatsApp only occur on text messages in MessagingStyle where the original
-            // message's specific millisecond timestamp is preserved.
-            // Never treat media placeholders (photos, videos, APKs, documents) or notifications
-            // sharing a fallback arrival postTime as message edits.
-            val isEligibleForEdit = (candidate.mediaTypeHint == null || candidate.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_NONE) &&
-                    candidate.timestamp > 0 &&
+            // Real edits in WhatsApp only occur on non-placeholder text messages in MessagingStyle
+            // where an existing stored message's exact sender and millisecond timestamp are preserved,
+            // its old text was replaced in-place, and the edit notification arrived meaningfully later (>= 3s)
+            // than the original postTime (blocking rapid same-second swipe-to-reply bursts).
+            val resolvedPreExistingMax = if (preExistingMaxTimestamp > 0L) {
+                preExistingMaxTimestamp
+            } else {
+                notificationDao.findLatestMessageInConversation(
+                    candidate.packageName,
+                    candidate.conversationTitle
+                )?.timestamp ?: 0L
+            }
+            val isNewerTimestamp = resolvedPreExistingMax > 0L && candidate.timestamp > resolvedPreExistingMax
+            val isEligibleForEdit = !isNewerTimestamp &&
+                    candidate.status != NotificationMessageEntity.STATUS_DELETED_NOTICE &&
+                    candidate.status != NotificationMessageEntity.STATUS_PREVIEW_HIDDEN &&
+                    candidate.status != NotificationMessageEntity.STATUS_CALL_LOG &&
+                    !candidate.isHiddenPreview &&
+                    (candidate.mediaTypeHint == null || candidate.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_NONE) &&
+                    candidate.timestamp > 0L &&
                     candidate.timestamp != candidate.postTimeMillis &&
                     !candidate.messageText.startsWith("Sent a ", ignoreCase = true) &&
                     !candidate.messageText.endsWith(".apk", ignoreCase = true)
@@ -426,12 +786,34 @@ class NotificationRepository(
                     timestamp = candidate.timestamp,
                     messageText = candidate.messageText
                 )
-                val originalIsMedia = originalMessage?.mediaTypeHint != null &&
-                        originalMessage.mediaTypeHint != NotificationMessageEntity.MEDIA_HINT_NONE ||
-                        originalMessage?.messageText?.startsWith("Sent a ", ignoreCase = true) == true ||
-                        originalMessage?.messageText?.endsWith(".apk", ignoreCase = true) == true
+                val wasInsertedInSameBatch = originalMessage != null && batchInserted.any { it.id == originalMessage.id }
+                val originalStillPresentInBatch = originalMessage != null &&
+                    batchContentKey(
+                        originalMessage.packageName,
+                        originalMessage.senderName,
+                        originalMessage.timestamp,
+                        originalMessage.messageText
+                    ) in incomingBatchKeys
+                val postTimeElapsedMs = if (originalMessage != null && candidate.postTimeMillis > 0L && originalMessage.postTimeMillis > 0L) {
+                    candidate.postTimeMillis - originalMessage.postTimeMillis
+                } else Long.MAX_VALUE
+                val tooFastForRealEdit = postTimeElapsedMs in Long.MIN_VALUE until 3_000L
+                val originalIsMediaOrPlaceholder = originalMessage == null ||
+                        originalMessage.isHiddenPreview ||
+                        originalMessage.status == NotificationMessageEntity.STATUS_DELETED_NOTICE ||
+                        originalMessage.status == NotificationMessageEntity.STATUS_PREVIEW_HIDDEN ||
+                        originalMessage.status == NotificationMessageEntity.STATUS_CALL_LOG ||
+                        (originalMessage.mediaTypeHint != null &&
+                            originalMessage.mediaTypeHint != NotificationMessageEntity.MEDIA_HINT_NONE) ||
+                        originalMessage.messageText.startsWith("Sent a ", ignoreCase = true) ||
+                        originalMessage.messageText.endsWith(".apk", ignoreCase = true)
 
-                if (originalMessage != null && !originalIsMedia) {
+                if (originalMessage != null &&
+                    !wasInsertedInSameBatch &&
+                    !originalStillPresentInBatch &&
+                    !tooFastForRealEdit &&
+                    !originalIsMediaOrPlaceholder
+                ) {
                     val editFp = if (candidate.fingerprint.isNotBlank()) candidate.fingerprint + "_edit" else ""
                     val updatedEntity = candidate.copy(
                         id = 0, // insert new entry so user sees edit history
@@ -474,50 +856,62 @@ class NotificationRepository(
         }
     }
 
-    suspend fun markConversationRead(conversationTitle: String, packageName: String? = null) {
-        notificationDao.markConversationAsRead(conversationTitle, packageName)
+    suspend fun markConversationRead(
+        conversationTitle: String,
+        packageName: String? = null,
+        conversationId: String = ""
+    ) = withContext(Dispatchers.IO) {
+        notificationDao.markConversationAsRead(conversationTitle, packageName, conversationId)
     }
 
-    suspend fun markAllAsRead(): Int {
+    suspend fun markAllAsRead(): Int = withContext(Dispatchers.IO) {
         val updated = notificationDao.markAllAsRead()
         AppLog.i(TAG, "Marked all chats as read, updated $updated messages")
-        return updated
+        updated
     }
 
-    suspend fun getMessagesForConversationList(conversationTitle: String, packageName: String? = null): List<NotificationMessageEntity> {
-        return notificationDao.getMessagesListByConversation(conversationTitle, packageName)
+    suspend fun getMessagesForConversationList(
+        conversationTitle: String,
+        packageName: String? = null,
+        conversationId: String = ""
+    ): List<NotificationMessageEntity> = withContext(Dispatchers.IO) {
+        notificationDao.getMessagesListByConversation(conversationTitle, packageName, conversationId)
             .sortedWith(NotificationMessageEntity.OLDEST_FIRST_COMPARATOR)
     }
 
-    suspend fun updateThumbnailPath(id: Long, thumbnailPath: String?) {
-        val existing = notificationDao.getById(id) ?: return
+    suspend fun updateThumbnailPath(id: Long, thumbnailPath: String?) = withContext(Dispatchers.IO) {
+        val existing = notificationDao.getById(id) ?: return@withContext
         notificationDao.update(existing.copy(thumbnailPath = thumbnailPath))
     }
 
-    suspend fun deleteMessage(id: Long) {
+    suspend fun deleteMessage(id: Long) = withContext(Dispatchers.IO) {
         notificationDao.deleteById(id)
     }
 
-    suspend fun deleteConversation(conversationTitle: String, packageName: String? = null) {
-        notificationDao.deleteConversation(conversationTitle, packageName)
+    suspend fun deleteConversation(
+        conversationTitle: String,
+        packageName: String? = null,
+        conversationId: String = ""
+    ) = withContext(Dispatchers.IO) {
+        notificationDao.deleteConversation(conversationTitle, packageName, conversationId)
     }
 
-    suspend fun clearHistory(): Int {
-        return notificationDao.deleteAll()
+    suspend fun clearHistory(): Int = withContext(Dispatchers.IO) {
+        notificationDao.deleteAll()
     }
 
-    suspend fun pruneOldMessages(retentionDays: Int): Int {
-        if (retentionDays <= 0) return 0
+    suspend fun pruneOldMessages(retentionDays: Int): Int = withContext(Dispatchers.IO) {
+        if (retentionDays <= 0) return@withContext 0
         val cutoff = System.currentTimeMillis() - (retentionDays.toLong() * 24 * 60 * 60 * 1000L)
-        return notificationDao.deleteOlderThan(cutoff)
+        notificationDao.deleteOlderThan(cutoff)
     }
 
-    suspend fun getAllForBackup(): List<NotificationMessageEntity> {
-        return notificationDao.getAllForBackup()
+    suspend fun getAllForBackup(): List<NotificationMessageEntity> = withContext(Dispatchers.IO) {
+        notificationDao.getAllForBackup()
     }
 
-    suspend fun restoreMessages(messages: List<NotificationMessageEntity>): List<Long> {
-        return notificationDao.insertAll(messages.map { it.withCaptureFingerprint() })
+    suspend fun restoreMessages(messages: List<NotificationMessageEntity>): List<Long> = withContext(Dispatchers.IO) {
+        notificationDao.insertAll(messages.map { it.withCaptureFingerprint() })
     }
 
     /**
@@ -534,11 +928,17 @@ class NotificationRepository(
                 if (resolved.conversationTitle != msg.conversationTitle &&
                     !NotificationMessageEntity.isGenericConversationTitle(resolved.conversationTitle)
                 ) {
+                    val newConversationId = NotificationMessageEntity.generateConversationId(
+                        packageName = msg.packageName,
+                        isGroup = resolved.isGroup,
+                        conversationTitle = resolved.conversationTitle
+                    )
                     notificationDao.updateConversationTitle(
                         id = msg.id,
                         newConversationTitle = resolved.conversationTitle,
                         newGroupTitle = resolved.groupTitle,
-                        isGroup = resolved.isGroup
+                        isGroup = resolved.isGroup,
+                        newConversationId = newConversationId
                     )
                     if (context != null) {
                         com.wamemory.app.util.AvatarHelper.cleanupAvatarForTitle(context, msg.conversationTitle, msg.packageName)
@@ -547,7 +947,31 @@ class NotificationRepository(
                 }
             }
             // 2. Fix Instagram 1-on-1 direct messages wrongly titled after user's handle (e.g. _hammad_tahir)
+            //    and repair any rows corrupted by reaction-sender splitting ("Reacted ... to your message")
             val allMessages = notificationDao.getAllNotificationsList()
+            for (msg in allMessages) {
+                val cleanTitle = NotificationMessageEntity.normalizeTitle(msg.conversationTitle).orEmpty()
+                if (NotificationMessageEntity.isReactionSenderCorruption(msg.senderName) &&
+                    cleanTitle.isNotBlank() &&
+                    !NotificationMessageEntity.isGenericConversationTitle(cleanTitle)
+                ) {
+                    val fixedConvId = NotificationMessageEntity.generateConversationId(
+                        packageName = msg.packageName,
+                        isGroup = false,
+                        conversationTitle = cleanTitle
+                    )
+                    notificationDao.update(
+                        msg.copy(
+                            conversationTitle = cleanTitle,
+                            senderName = cleanTitle,
+                            groupTitle = null,
+                            isGroup = false,
+                            conversationId = fixedConvId
+                        )
+                    )
+                    migratedCount++
+                }
+            }
             val instaHandleMessages = allMessages.filter {
                 it.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
                         (it.conversationTitle.startsWith("_") || (it.groupTitle != null && it.groupTitle!!.startsWith("_")))
@@ -565,13 +989,19 @@ class NotificationRepository(
                 }
                 val newTitle = if (!newSender.startsWith("_") && newSender.isNotBlank() && !NotificationMessageEntity.isGenericConversationTitle(newSender)) newSender else null
                 if (newTitle != null) {
+                    val fixedConvId = NotificationMessageEntity.generateConversationId(
+                        packageName = msg.packageName,
+                        isGroup = false,
+                        conversationTitle = newTitle
+                    )
                     notificationDao.update(
                         msg.copy(
                             conversationTitle = newTitle,
                             senderName = newSender,
                             messageText = newText,
                             groupTitle = null,
-                            isGroup = false
+                            isGroup = false,
+                            conversationId = fixedConvId
                         )
                     )
                     if (context != null) {
@@ -618,6 +1048,282 @@ class NotificationRepository(
         return migratedCount
     }
 
+    private fun isSafeDmSenderCandidate(sender: String): Boolean {
+        val clean = sender.trim()
+        if (clean.isEmpty() || clean.length > 40) return false
+        if (clean.contains("://") || clean.equals("http", true) || clean.equals("https", true)) return false
+        if (NotificationMessageEntity.isGenericConversationTitle(clean)) return false
+        if (com.wamemory.app.service.NotificationParser.isSelfName(clean)) return false
+        if (NotificationMessageEntity.isReactionSenderCorruption(clean)) return false
+        if (com.wamemory.app.service.NotificationParser.isSummaryText(clean)) return false
+        return true
+    }
+
+    /**
+     * Non-destructively repairs existing rows that were routed to the wrong conversation thread:
+     * - Restores generic/multi-chat summary titled messages to their real sender when available
+     * - Splits `"Sender @ Group"` titles into proper group threads and cleans `@ Group` sender suffixes
+     * - Repairs Instagram self-handle duplicate threads (e.g. `_hammad_tahir` duplicating `hania`)
+     * - Separates mixed 1-on-1 DM messages whose distinct senderName was overwritten by another chat
+     * - Normalizes titles (invisible marks / "(N messages)") and keeps groupTitle + conversationId consistent
+     */
+    suspend fun repairMisroutedConversationThreads(context: android.content.Context? = null): Int = saveMutex.withLock {
+        var repairedCount = 0
+        try {
+            val allMessages = notificationDao.getAllNotificationsList()
+            if (allMessages.isEmpty()) return@withLock 0
+
+            val discoveredIgHandles = HashSet<String>()
+            if (context != null) {
+                discoveredIgHandles.addAll(SettingsRepository(context).getKnownInstagramHandles())
+            }
+            val handlePrefixRegex = Regex("^\\((_[a-zA-Z0-9._]{1,29}|[a-zA-Z0-9._]*[._][a-zA-Z0-9._]{2,29})\\)\\s+")
+            for (m in allMessages) {
+                if (m.packageName == NotificationMessageEntity.PKG_INSTAGRAM) {
+                    val sub = m.subText?.trim()?.removePrefix("(")?.removeSuffix(")")?.trim()
+                    if (!sub.isNullOrBlank() &&
+                        !sub.contains(" ") &&
+                        !NotificationMessageEntity.isGenericConversationTitle(sub) &&
+                        !com.wamemory.app.service.NotificationParser.isSummaryText(sub)
+                    ) {
+                        discoveredIgHandles.add(sub)
+                    }
+                    handlePrefixRegex.find(m.conversationTitle)?.groupValues?.getOrNull(1)?.let { discoveredIgHandles.add(it) }
+                    m.groupTitle?.let { g ->
+                        handlePrefixRegex.find(g)?.groupValues?.getOrNull(1)?.let { discoveredIgHandles.add(it) }
+                    }
+                    // If a row's conversationTitle starts with `_` yet holds a distinct valid senderName on a DM,
+                    // that `_handle` is the logged-in account handle accidentally placed in title.
+                    val normConv = NotificationMessageEntity.normalizeTitle(m.conversationTitle).orEmpty()
+                    val normSender = NotificationMessageEntity.normalizeTitle(m.senderName).orEmpty()
+                    if (!m.isGroup &&
+                        normConv.startsWith("_") &&
+                        isSafeDmSenderCandidate(normSender) &&
+                        !normSender.equals(normConv, ignoreCase = true)
+                    ) {
+                        discoveredIgHandles.add(normConv)
+                    }
+                }
+            }
+            if (context != null && discoveredIgHandles.isNotEmpty()) {
+                SettingsRepository(context).recordInstagramHandles(discoveredIgHandles)
+            }
+            val lowerIgSelfHandles = discoveredIgHandles.mapTo(HashSet()) { it.lowercase() }
+            val nonSelfIgTitles = allMessages
+                .filter {
+                    it.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
+                        !NotificationMessageEntity.isGenericConversationTitle(it.conversationTitle) &&
+                        !lowerIgSelfHandles.contains((NotificationMessageEntity.normalizeTitle(it.conversationTitle) ?: it.conversationTitle).lowercase())
+                }
+                .mapNotNull { NotificationMessageEntity.normalizeTitle(it.conversationTitle) }
+                .distinctBy { it.lowercase() }
+
+            val existingNonGenericTitlesByPkg = allMessages
+                .filter {
+                    !NotificationMessageEntity.isGenericConversationTitle(it.conversationTitle) &&
+                        !(it.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
+                            lowerIgSelfHandles.contains(it.conversationTitle.trim().lowercase()))
+                }
+                .groupBy { it.packageName }
+                .mapValues { (_, rows) ->
+                    rows.mapNotNullTo(HashSet()) {
+                        NotificationMessageEntity.normalizeTitle(it.conversationTitle)?.lowercase()
+                    }
+                }
+
+            val distinctDmSendersByThread = allMessages
+                .filter { !it.isGroup && it.status != NotificationMessageEntity.STATUS_CALL_LOG }
+                .groupBy {
+                    val cleanTitle = NotificationMessageEntity.normalizeTitle(it.conversationTitle) ?: it.conversationTitle.trim()
+                    "${it.packageName}|${cleanTitle.lowercase()}"
+                }
+                .mapValues { (_, rows) ->
+                    rows.mapNotNullTo(HashSet()) { row ->
+                        NotificationMessageEntity.normalizeTitle(row.senderName)
+                            ?.takeIf { isSafeDmSenderCandidate(it) }
+                            ?.lowercase()
+                    }
+                }
+
+            val genuineDmTitlesByPkg = allMessages
+                .filter {
+                    !it.isGroup &&
+                        it.status != NotificationMessageEntity.STATUS_CALL_LOG &&
+                        !NotificationMessageEntity.isGenericConversationTitle(it.conversationTitle)
+                }
+                .filter { row ->
+                    val conv = NotificationMessageEntity.normalizeTitle(row.conversationTitle) ?: row.conversationTitle.trim()
+                    val sender = NotificationMessageEntity.normalizeTitle(row.senderName) ?: row.senderName.trim()
+                    conv.equals(sender, ignoreCase = true)
+                }
+                .groupBy { it.packageName }
+                .mapValues { (_, rows) ->
+                    rows.mapNotNullTo(HashSet()) {
+                        NotificationMessageEntity.normalizeTitle(it.conversationTitle)?.lowercase()
+                    }
+                }
+
+            for (msg in allMessages) {
+                var targetTitle = NotificationMessageEntity.normalizeTitle(msg.conversationTitle) ?: msg.conversationTitle.trim()
+                var targetSender = NotificationMessageEntity.normalizeTitle(msg.senderName) ?: msg.senderName.trim()
+                var targetText = msg.messageText
+                var targetIsGroup = msg.isGroup
+                var targetGroupTitle = msg.groupTitle?.let { NotificationMessageEntity.normalizeTitle(it) ?: it.trim() }
+
+                // 1. Repair WhatsApp "Sender @ Group Name" rows into the real group thread
+                val convAtSplit = com.wamemory.app.service.NotificationParser.splitSenderAtGroup(targetTitle)
+                if (convAtSplit != null) {
+                    targetTitle = convAtSplit.second
+                    targetIsGroup = true
+                    targetGroupTitle = convAtSplit.second
+                    val senderAtSplit = com.wamemory.app.service.NotificationParser.splitSenderAtGroup(targetSender)
+                    if (senderAtSplit != null) {
+                        targetSender = senderAtSplit.first
+                    } else if (targetSender.equals(msg.conversationTitle.trim(), ignoreCase = true) ||
+                        NotificationMessageEntity.isGenericConversationTitle(targetSender)
+                    ) {
+                        targetSender = convAtSplit.first
+                    }
+                } else {
+                    val senderAtSplit = com.wamemory.app.service.NotificationParser.splitSenderAtGroup(targetSender)
+                    if (senderAtSplit != null &&
+                        (targetIsGroup || targetTitle.equals(senderAtSplit.second, ignoreCase = true) || targetTitle.startsWith(senderAtSplit.second.take(10), ignoreCase = true))
+                    ) {
+                        targetSender = senderAtSplit.first
+                        targetIsGroup = true
+                        targetGroupTitle = targetGroupTitle ?: targetTitle
+                    }
+                }
+
+                // 2. Repair Instagram self-handle threads (e.g. `_hammad_tahir`)
+                if (msg.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
+                    lowerIgSelfHandles.contains(targetTitle.lowercase())
+                ) {
+                    val senderNotSelf = isSafeDmSenderCandidate(targetSender) &&
+                        !lowerIgSelfHandles.contains(targetSender.lowercase())
+                    if (senderNotSelf) {
+                        targetTitle = targetSender
+                        targetIsGroup = false
+                        targetGroupTitle = null
+                    } else if (targetText.contains(": ")) {
+                        val colonSender = NotificationMessageEntity.normalizeTitle(targetText.substringBefore(": ").trim())
+                        val colonRest = targetText.substringAfter(": ").trim()
+                        if (!colonSender.isNullOrBlank() &&
+                            colonRest.isNotBlank() &&
+                            isSafeDmSenderCandidate(colonSender) &&
+                            !lowerIgSelfHandles.contains(colonSender.lowercase())
+                        ) {
+                            targetSender = colonSender
+                            targetText = colonRest
+                            targetTitle = colonSender
+                            targetIsGroup = false
+                            targetGroupTitle = null
+                        }
+                    } else if (context != null) {
+                        val matchedPeer = com.wamemory.app.util.AvatarHelper.findMatchingContactByAvatar(
+                            context = context,
+                            sourceTitle = targetTitle,
+                            packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+                            candidateTitles = nonSelfIgTitles
+                        )
+                        if (!matchedPeer.isNullOrBlank()) {
+                            targetTitle = matchedPeer
+                            targetSender = matchedPeer
+                            targetIsGroup = false
+                            targetGroupTitle = null
+                        }
+                    }
+                }
+
+                val isGenericOrSummaryConv = NotificationMessageEntity.isGenericConversationTitle(targetTitle) ||
+                    com.wamemory.app.service.NotificationParser.isSummaryText(targetTitle)
+
+                if (isGenericOrSummaryConv && isSafeDmSenderCandidate(targetSender) &&
+                    !(msg.packageName == NotificationMessageEntity.PKG_INSTAGRAM && lowerIgSelfHandles.contains(targetSender.lowercase()))
+                ) {
+                    targetTitle = targetSender
+                    targetIsGroup = false
+                    targetGroupTitle = null
+                } else if (!targetIsGroup &&
+                    msg.status != NotificationMessageEntity.STATUS_CALL_LOG &&
+                    isSafeDmSenderCandidate(targetSender) &&
+                    !(msg.packageName == NotificationMessageEntity.PKG_INSTAGRAM && lowerIgSelfHandles.contains(targetSender.lowercase())) &&
+                    !targetSender.equals(targetTitle, ignoreCase = true)
+                ) {
+                    val dmKey = "${msg.packageName}|${targetTitle.lowercase()}"
+                    val dmSenders = distinctDmSendersByThread[dmKey].orEmpty()
+                    val senderHasOwnThread = existingNonGenericTitlesByPkg[msg.packageName]
+                        ?.contains(targetSender.lowercase()) == true
+                    if (dmSenders.size > 1 || senderHasOwnThread) {
+                        targetTitle = targetSender
+                        targetIsGroup = false
+                        targetGroupTitle = null
+                    }
+                } else if (msg.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
+                    targetIsGroup &&
+                    genuineDmTitlesByPkg[msg.packageName]?.contains(targetTitle.lowercase()) == true &&
+                    isSafeDmSenderCandidate(targetSender) &&
+                    !lowerIgSelfHandles.contains(targetSender.lowercase())
+                ) {
+                    targetTitle = targetSender
+                    targetIsGroup = false
+                    targetGroupTitle = null
+                } else if (targetIsGroup &&
+                    !targetGroupTitle.isNullOrBlank() &&
+                    !targetGroupTitle.equals(targetTitle, ignoreCase = true) &&
+                    !NotificationMessageEntity.isGenericConversationTitle(targetGroupTitle) &&
+                    !com.wamemory.app.service.NotificationParser.isSummaryText(targetGroupTitle)
+                ) {
+                    targetTitle = targetGroupTitle
+                }
+
+                val expectedGroupTitle = if (targetIsGroup) (targetGroupTitle ?: targetTitle) else null
+                val expectedConvId = NotificationMessageEntity.generateConversationId(
+                    packageName = msg.packageName,
+                    isGroup = targetIsGroup,
+                    conversationTitle = targetTitle
+                )
+
+                if (msg.conversationTitle != targetTitle ||
+                    msg.senderName != targetSender ||
+                    msg.messageText != targetText ||
+                    msg.isGroup != targetIsGroup ||
+                    msg.groupTitle != expectedGroupTitle ||
+                    msg.conversationId != expectedConvId
+                ) {
+                    notificationDao.update(
+                        msg.copy(
+                            conversationTitle = targetTitle,
+                            senderName = targetSender,
+                            messageText = targetText,
+                            isGroup = targetIsGroup,
+                            groupTitle = expectedGroupTitle,
+                            conversationId = expectedConvId
+                        )
+                    )
+                    repairedCount++
+                }
+            }
+
+            if (context != null) {
+                for (selfHandle in discoveredIgHandles) {
+                    com.wamemory.app.util.AvatarHelper.cleanupAvatarForTitle(
+                        context = context,
+                        conversationTitle = selfHandle,
+                        packageName = NotificationMessageEntity.PKG_INSTAGRAM
+                    )
+                }
+            }
+
+            if (repairedCount > 0) {
+                AppLog.i(TAG, "DIAGNOSTIC: Repaired $repairedCount misrouted conversation thread records")
+            }
+        } catch (e: Exception) {
+            AppLog.e(TAG, "Error repairing misrouted conversation threads", e)
+        }
+        return repairedCount
+    }
+
     /**
      * Performs an audit and safe deduplication of existing database records.
      * Supports a dry-run mode that reports proposed duplicate pairs without deleting them.
@@ -639,11 +1345,17 @@ class NotificationRepository(
                     !NotificationMessageEntity.isGenericConversationTitle(resolved.conversationTitle)
                 ) {
                     if (!dryRun) {
+                        val newConversationId = NotificationMessageEntity.generateConversationId(
+                            packageName = msg.packageName,
+                            isGroup = resolved.isGroup,
+                            conversationTitle = resolved.conversationTitle
+                        )
                         notificationDao.updateConversationTitle(
                             id = msg.id,
                             newConversationTitle = resolved.conversationTitle,
                             newGroupTitle = resolved.groupTitle,
-                            isGroup = resolved.isGroup
+                            isGroup = resolved.isGroup,
+                            newConversationId = newConversationId
                         )
                         if (context != null) {
                             com.wamemory.app.util.AvatarHelper.cleanupAvatarForTitle(context, msg.conversationTitle, msg.packageName)
@@ -656,8 +1368,9 @@ class NotificationRepository(
             val allMessages = notificationDao.getAllMessagesForDeduplication()
             val toDelete = mutableSetOf<Long>()
 
-            // Step 1: Noise identification
+            // Step 1: Noise identification (preserve structured STATUS_CALL_LOG entries)
             for (msg in allMessages) {
+                if (msg.status == NotificationMessageEntity.STATUS_CALL_LOG) continue
                 if (com.wamemory.app.service.NotificationParser.isNonMessageContent(msg.conversationTitle, msg.messageText) ||
                     msg.messageText.startsWith("Sending message", ignoreCase = true) ||
                     msg.messageText.startsWith("Sending file", ignoreCase = true)
@@ -763,9 +1476,15 @@ class NotificationRepository(
     }
 
     private fun NotificationMessageEntity.withCaptureFingerprint(): NotificationMessageEntity {
-        if (captureFingerprint.isNotBlank()) return this
-        return copy(
-            captureFingerprint = NotificationMessageEntity.generateCaptureFingerprint(
+        val resolvedConvId = if (conversationId.isNotBlank()) {
+            conversationId
+        } else {
+            NotificationMessageEntity.generateConversationId(packageName, isGroup, conversationTitle)
+        }
+        val resolvedCaptureFp = if (captureFingerprint.isNotBlank()) {
+            captureFingerprint
+        } else {
+            NotificationMessageEntity.generateCaptureFingerprint(
                 packageName = packageName,
                 conversationTitle = conversationTitle,
                 senderName = senderName,
@@ -775,11 +1494,33 @@ class NotificationRepository(
                 notificationTag = notificationTag,
                 postTimeMillis = postTimeMillis.takeIf { it > 0 } ?: timestamp
             )
-        )
+        }
+        return if (resolvedConvId == conversationId && resolvedCaptureFp == captureFingerprint) {
+            this
+        } else {
+            copy(conversationId = resolvedConvId, captureFingerprint = resolvedCaptureFp)
+        }
     }
 
     companion object {
         private const val TAG = "NotificationRepository"
+
+        /**
+         * Converts raw user search input into an FTS4 prefix query (e.g. "hello wor" -> "hello* wor*")
+         * when tokens are safe alphanumeric words >= 2 chars, returning null to fall back to LIKE
+         * when query is blank or contains special punctuation/symbols.
+         */
+        fun buildSafeFtsPrefixQuery(rawQuery: String): String? {
+            val trimmed = rawQuery.trim()
+            if (trimmed.isEmpty()) return null
+            val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (tokens.isEmpty()) return null
+            val allSafe = tokens.all { token ->
+                token.length >= 2 && token.all { it.isLetterOrDigit() || it == '_' }
+            }
+            if (!allSafe) return null
+            return tokens.joinToString(" ") { "$it*" }
+        }
 
         /**
          * Determines if an incoming candidate represents the exact same message event
@@ -802,7 +1543,8 @@ class NotificationRepository(
             if (!existing.senderName.equals(candidate.senderName, ignoreCase = true)) return false
 
             val textMatches = existing.messageText.trim().equals(candidate.messageText.trim(), ignoreCase = true)
-            val isPostReelPlaceholder = ((existing.messageText.trim().equals("Photo", true) && (candidate.messageText.contains("post", true) || candidate.messageText.contains("reel", true))) ||
+            val isPostReelPlaceholder = existing.packageName == NotificationMessageEntity.PKG_INSTAGRAM &&
+                    ((existing.messageText.trim().equals("Photo", true) && (candidate.messageText.contains("post", true) || candidate.messageText.contains("reel", true))) ||
                     (candidate.messageText.trim().equals("Photo", true) && (existing.messageText.contains("post", true) || existing.messageText.contains("reel", true))) ||
                     (existing.messageText.contains("post", true) && candidate.messageText.contains("reel", true)) ||
                     (existing.messageText.contains("reel", true) && candidate.messageText.contains("post", true)))
@@ -845,6 +1587,15 @@ class NotificationRepository(
 
             val postTimeDiff = kotlin.math.abs(existing.postTimeMillis - candidate.postTimeMillis)
             val timeDiff = kotlin.math.abs(existing.timestamp - candidate.timestamp)
+
+            // View Once protection: two separate View Once Photo/Video notifications must NEVER be collapsed
+            if ((existing.isViewOnce || candidate.isViewOnce) &&
+                existing.fingerprint != candidate.fingerprint &&
+                existing.captureFingerprint != candidate.captureFingerprint &&
+                (postTimeDiff > 3500L || (existing.timestamp > 0 && candidate.timestamp > 0 && existing.timestamp != candidate.timestamp))
+            ) {
+                return false
+            }
 
             val sameNotificationIdentity = existing.notificationId == candidate.notificationId &&
                     !existing.notificationTag.isNullOrBlank() &&

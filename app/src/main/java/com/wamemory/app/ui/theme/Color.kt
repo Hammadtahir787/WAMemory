@@ -8,13 +8,13 @@ import androidx.compose.ui.unit.dp
 // ===========================================================================
 
 // --- Dark Theme Surfaces (Default / OLED optimized) ---
-val CharcoalDarkest = Color(0xFF101216)        // Background
-val CharcoalDark = Color(0xFF14171D)           // Secondary dark base
-val CharcoalSurface = Color(0xFF181C22)        // Cards and elevated surfaces
-val CharcoalSurfaceVariant = Color(0xFF222730) // Elevated components, chips, search
-val CharcoalSurfaceElevated = Color(0xFF2A303C) // Floating / modal surfaces
-val CharcoalBorder = Color(0xFF2B303C)         // Crisp border
-val DividerColor = Color(0xFF1F232B)           // Dividers
+val CharcoalDarkest = Color(0xFF0C0E12)        // Deep obsidian OLED background
+val CharcoalDark = Color(0xFF11141B)           // Secondary dark base
+val CharcoalSurface = Color(0xFF151A22)        // Cards and elevated surfaces
+val CharcoalSurfaceVariant = Color(0xFF1E2430) // Elevated components, chips, search
+val CharcoalSurfaceElevated = Color(0xFF272F3E) // Floating / modal surfaces
+val CharcoalBorder = Color(0xFF283040)         // Crisp subtle border
+val DividerColor = Color(0xFF1B202A)           // Hairline dividers
 
 // --- Light Theme Surfaces ---
 val LightBackground = Color(0xFFF7F8FA)        // Clean off-white background
@@ -40,12 +40,15 @@ val PrimaryAccent = Color(0xFF25D366)          // WhatsApp Green
 val PrimaryAccentMuted = Color(0xFF132B1C)     // Subtle accent container dark
 val LightPrimaryAccentMuted = Color(0xFFE8F8EE)// Subtle accent container light
 
-// Backward-compatible alias tokens
+// Backward-compatible & AI Accent Tokens
 val WhatsAppGreen = PrimaryAccent
-val TealAccent = PrimaryAccent
-val TealCyan = PrimaryAccent
-val CyanAccent = PrimaryAccent
-val TealMuted = PrimaryAccentMuted
+val AiTeal = Color(0xFF2DD4BF)                 // Signature Offline AI Cyan-Teal
+val AiBlue = Color(0xFF38BDF8)                 // Secondary AI Sky accent
+val AiPurple = Color(0xFFA78BFA)               // Semantic highlight violet
+val TealAccent = AiTeal
+val TealCyan = AiTeal
+val CyanAccent = AiBlue
+val TealMuted = Color(0xFF11292B)
 
 // --- Platform Identifiers ---
 val WhatsAppBusinessTeal = Color(0xFF128C7E)

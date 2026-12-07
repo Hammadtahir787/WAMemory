@@ -802,4 +802,826 @@ class NotificationParserTest {
         assertEquals("Theek ha khana garam kr doon gi", results[1].messageText)
         assertEquals("Mama", results[1].senderName)
     }
+
+    @Test
+    fun parseRawData_sameContactWhatsAppVsBusiness_producesSeparateConversationIds() {
+        val waRaw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|1|null|1000",
+            notificationId = 1,
+            notificationTag = null,
+            postTime = 1700001000000L,
+            title = "Ali",
+            text = "Hello from personal WA",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Ali",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            messagingStyleMessages = listOf(ParsedMessagingMessage("Ali", "Hello from personal WA", 1700001000000L))
+        )
+        val wabRaw = waRaw.copy(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP_BUSINESS,
+            notificationKey = "0|com.whatsapp.w4b|2|null|1000",
+            notificationId = 2
+        )
+
+        val waMsg = NotificationParser.parseRawData(waRaw).single()
+        val wabMsg = NotificationParser.parseRawData(wabRaw).single()
+
+        assertFalse(waMsg.isGroup)
+        assertFalse(wabMsg.isGroup)
+        assertTrue(waMsg.conversationId.isNotBlank())
+        assertTrue(wabMsg.conversationId.isNotBlank())
+        assertTrue("Personal WA and Business chats must never share conversationId", waMsg.conversationId != wabMsg.conversationId)
+    }
+
+    @Test
+    fun parseRawData_groupChatAndNormalizedTitle_preservesThreadMapping() {
+        val groupRaw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|10|null|1000",
+            notificationId = 10,
+            notificationTag = null,
+            postTime = 1700002000000L,
+            title = "Weekend Trip (4 messages)",
+            text = "Bob: Bringing snacks",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Weekend Trip (4 messages)",
+            isGroupSummary = false,
+            isGroupConversation = true,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Alice", "On my way", 1700001995000L),
+                ParsedMessagingMessage("Bob", "Bringing snacks", 1700002000000L)
+            )
+        )
+
+        val results = NotificationParser.parseRawData(groupRaw)
+        assertEquals(2, results.size)
+        assertTrue(results.all { it.isGroup })
+        assertTrue(results.all { it.conversationTitle == "Weekend Trip" })
+        assertEquals("Alice", results[0].senderName)
+        assertEquals("Bob", results[1].senderName)
+        assertEquals(results[0].conversationId, results[1].conversationId)
+    }
+
+    @Test
+    fun parseRawData_oneOnOneSameTitleAsGroup_producesDifferentConversationId() {
+        val oneOnOneId = NotificationMessageEntity.generateConversationId(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            isGroup = false,
+            conversationTitle = "Family"
+        )
+        val groupId = NotificationMessageEntity.generateConversationId(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            isGroup = true,
+            conversationTitle = "Family"
+        )
+        assertTrue("1-on-1 and group chats with same name must map to distinct threads", oneOnOneId != groupId)
+    }
+
+    @Test
+    fun parseRawData_summaryWithMixedSendersAndNoConversationTitle_separatesThreadsPerSender() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|0|null|1000",
+            notificationId = 0,
+            notificationTag = null,
+            postTime = 1700003000000L,
+            title = "WhatsApp",
+            text = "2 new messages",
+            subText = null,
+            summaryText = "2 messages from 2 chats",
+            bigText = null,
+            conversationTitle = null,
+            isGroupSummary = true,
+            textLines = listOf(
+                "Alice: Secret message for Alice chat",
+                "Bob: Separate message for Bob chat"
+            )
+        )
+
+        val results = NotificationParser.parseRawData(raw)
+        assertEquals(2, results.size)
+        assertEquals("Alice", results[0].conversationTitle)
+        assertEquals("Alice", results[0].senderName)
+        assertFalse(results[0].isGroup)
+        assertEquals("Bob", results[1].conversationTitle)
+        assertEquals("Bob", results[1].senderName)
+        assertFalse(results[1].isGroup)
+        assertTrue(
+            "Mixed-sender inbox lines must map to distinct conversationIds",
+            results[0].conversationId != results[1].conversationId
+        )
+    }
+
+    @Test
+    fun parseRawData_viewOncePhotoAndVideo_setsIsViewOnceWithoutDropping() {
+        val rawPhoto = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|55|null|1000",
+            notificationId = 55,
+            notificationTag = null,
+            postTime = 1700004000000L,
+            title = "Zara",
+            text = "① Photo",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Zara",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            messagingStyleMessages = listOf(ParsedMessagingMessage("Zara", "① Photo", 1700004000000L))
+        )
+        val rawVideo = rawPhoto.copy(
+            notificationId = 56,
+            text = "View once video",
+            messagingStyleMessages = listOf(ParsedMessagingMessage("Zara", "View once video", 1700004005000L))
+        )
+
+        val photoMsg = NotificationParser.parseRawData(rawPhoto).single()
+        val videoMsg = NotificationParser.parseRawData(rawVideo).single()
+
+        assertTrue(photoMsg.isViewOnce)
+        assertEquals(NotificationMessageEntity.MEDIA_HINT_PHOTO, photoMsg.mediaTypeHint)
+        assertEquals("Zara", photoMsg.conversationTitle)
+
+        assertTrue(videoMsg.isViewOnce)
+        assertEquals(NotificationMessageEntity.MEDIA_HINT_VIDEO, videoMsg.mediaTypeHint)
+    }
+
+    @Test
+    fun parseRawData_instagramReactionInDm_doesNotSplitChatOrCorruptSender() {
+        val normalDm = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+            notificationKey = "0|com.instagram.android|101|ig_thread_hania|1000",
+            notificationId = 101,
+            notificationTag = "ig_thread_hania",
+            postTime = 1700005000000L,
+            title = "(_hammad_tahir) hania",
+            text = "Ok done",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "(_hammad_tahir) hania",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("hania", "Ok done", 1700005000000L)
+            )
+        )
+        val reactionDm = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+            notificationKey = "0|com.instagram.android|102|ig_thread_hania|1000",
+            notificationId = 102,
+            notificationTag = "ig_thread_hania",
+            postTime = 1700005005000L,
+            title = "(_hammad_tahir) hania",
+            text = "Reacted 😂 to your message: Ok done",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "hania",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("hania", "Reacted 😂 to your message: Ok done", 1700005005000L)
+            )
+        )
+
+        val first = NotificationParser.parseRawData(normalDm).single()
+        val second = NotificationParser.parseRawData(reactionDm).single()
+
+        assertEquals("hania", first.conversationTitle)
+        assertEquals("hania", first.senderName)
+        assertFalse(first.isGroup)
+
+        assertEquals("hania", second.conversationTitle)
+        assertEquals("hania", second.senderName)
+        assertFalse(second.isGroup)
+        assertEquals(first.conversationId, second.conversationId)
+    }
+
+    @Test
+    fun parseRawData_oneOnOneMessageContainingColon_keepsDmThreadIntact() {
+        val plain = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|1|chat_suleman|1000",
+            notificationId = 1,
+            notificationTag = "chat_suleman",
+            postTime = 1700006000000L,
+            title = "Muhammad Suleman",
+            text = "Salam",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Muhammad Suleman",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Muhammad Suleman", "Salam", 1700006000000L)
+            )
+        )
+        val withColon = plain.copy(
+            postTime = 1700006010000L,
+            text = "Assignment: submit today before 10:30 PM",
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Muhammad Suleman", "Assignment: submit today before 10:30 PM", 1700006010000L)
+            )
+        )
+
+        val m1 = NotificationParser.parseRawData(plain).single()
+        val m2 = NotificationParser.parseRawData(withColon).single()
+
+        assertFalse(m1.isGroup)
+        assertFalse(m2.isGroup)
+        assertEquals("Muhammad Suleman", m2.conversationTitle)
+        assertEquals("Muhammad Suleman", m2.senderName)
+        assertEquals(m1.conversationId, m2.conversationId)
+    }
+
+    @Test
+    fun parseRawData_invisibleDirectionalMarksInTitle_normalizesToSameConversationId() {
+        val groupWithBidi = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|1|grp_3idiots|1000",
+            notificationId = 1,
+            notificationTag = "grp_3idiots",
+            postTime = 1700007000000L,
+            title = "\u200E3 idiots",
+            text = "Ali: Hello",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "\u200E3 idiots",
+            isGroupSummary = false,
+            isGroupConversation = true,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Ali", "Hello", 1700007000000L)
+            )
+        )
+        val cleanGroup = groupWithBidi.copy(
+            title = "3 idiots",
+            conversationTitle = "3 idiots"
+        )
+
+        val p1 = NotificationParser.parseRawData(groupWithBidi).single()
+        val p2 = NotificationParser.parseRawData(cleanGroup).single()
+
+        assertEquals("3 idiots", p1.conversationTitle)
+        assertEquals(p2.conversationId, p1.conversationId)
+    }
+
+    @Test
+    fun parseRawData_ambiguousSummaryWithoutSenderLines_dropsInsteadOfCrossMerging() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|0|null|1000",
+            notificationId = 0,
+            notificationTag = null,
+            postTime = 1700008000000L,
+            title = "WhatsApp",
+            text = "2 messages from 2 chats",
+            subText = null,
+            summaryText = "2 messages from 2 chats",
+            bigText = null,
+            conversationTitle = null,
+            isGroupSummary = true,
+            textLines = emptyList()
+        )
+
+        val results = NotificationParser.parseRawData(raw)
+        assertTrue(results.isEmpty())
+    }
+
+    @Test
+    fun parseCallNotification_whatsappIncomingAndOngoingCall_matchesChatConversationId() {
+        val textMsg = NotificationParser.parseRawData(
+            RawNotificationData(
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                notificationKey = "0|com.whatsapp|1|ali_tag|1000",
+                notificationId = 1,
+                notificationTag = "ali_tag",
+                postTime = 1700009000000L,
+                title = "Ali",
+                text = "Call me",
+                subText = null,
+                summaryText = null,
+                bigText = null,
+                conversationTitle = "Ali",
+                isGroupSummary = false,
+                isGroupConversation = false,
+                messagingStyleMessages = listOf(ParsedMessagingMessage("Ali", "Call me", 1700009000000L))
+            )
+        ).single()
+
+        val incomingCall = NotificationParser.parseCallNotification(
+            RawNotificationData(
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                notificationKey = "0|com.whatsapp|99|call_ali|1000",
+                notificationId = 99,
+                notificationTag = "call_ali",
+                postTime = 1700009005000L,
+                title = "Ali",
+                text = "Incoming voice call",
+                subText = null,
+                summaryText = null,
+                bigText = null,
+                conversationTitle = null,
+                isGroupSummary = false,
+                category = android.app.Notification.CATEGORY_CALL,
+                isOngoing = true
+            )
+        ).single()
+
+        assertTrue(incomingCall.isLiveCall)
+        assertFalse(incomingCall.isAnsweredOngoing)
+        assertEquals("Voice call", incomingCall.callTypeLabel)
+        assertEquals(NotificationMessageEntity.STATUS_CALL_LOG, incomingCall.entity.status)
+        assertEquals(NotificationMessageEntity.MEDIA_HINT_NONE, incomingCall.entity.mediaTypeHint)
+        assertEquals(textMsg.conversationId, incomingCall.entity.conversationId)
+
+        val ongoingCall = NotificationParser.parseCallNotification(
+            RawNotificationData(
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                notificationKey = "0|com.whatsapp|99|call_ali|1000",
+                notificationId = 99,
+                notificationTag = "call_ali",
+                postTime = 1700009010000L,
+                title = "Ali",
+                text = "Ongoing voice call • 00:05",
+                subText = null,
+                summaryText = null,
+                bigText = null,
+                conversationTitle = null,
+                isGroupSummary = false,
+                category = android.app.Notification.CATEGORY_CALL,
+                isOngoing = true
+            )
+        ).single()
+
+        assertTrue(ongoingCall.isLiveCall)
+        assertTrue(ongoingCall.isAnsweredOngoing)
+        assertEquals(textMsg.conversationId, ongoingCall.entity.conversationId)
+    }
+
+    @Test
+    fun parseCallNotification_swappedMissedCallAndBundledLines_isolatesIntoProperChats() {
+        val swappedMissed = NotificationParser.parseCallNotification(
+            RawNotificationData(
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                notificationKey = "0|com.whatsapp|200|missed|1000",
+                notificationId = 200,
+                notificationTag = null,
+                postTime = 1700009100000L,
+                title = "Missed voice call",
+                text = "Ali",
+                subText = null,
+                summaryText = null,
+                bigText = null,
+                conversationTitle = null,
+                isGroupSummary = false
+            )
+        ).single()
+
+        assertTrue(swappedMissed.isMissed)
+        assertFalse(swappedMissed.isLiveCall)
+        assertEquals("Ali", swappedMissed.entity.conversationTitle)
+        assertEquals("Missed voice call", swappedMissed.entity.messageText)
+        assertFalse(swappedMissed.entity.isRead)
+
+        val igVideoMissed = NotificationParser.parseCallNotification(
+            RawNotificationData(
+                packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+                notificationKey = "0|com.instagram.android|201|ig_hania|1000",
+                notificationId = 201,
+                notificationTag = "ig_hania",
+                postTime = 1700009110000L,
+                title = "(_hammad_tahir) hania",
+                text = "Missed video call",
+                subText = "_hammad_tahir",
+                summaryText = null,
+                bigText = null,
+                conversationTitle = "(_hammad_tahir) hania",
+                isGroupSummary = false
+            )
+        ).single()
+
+        assertEquals("hania", igVideoMissed.entity.conversationTitle)
+        assertFalse(igVideoMissed.entity.isGroup)
+        assertEquals("Missed video call", igVideoMissed.entity.messageText)
+
+        val bundled = NotificationParser.parseCallNotification(
+            RawNotificationData(
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                notificationKey = "0|com.whatsapp|202|null|1000",
+                notificationId = 202,
+                notificationTag = null,
+                postTime = 1700009120000L,
+                title = "2 missed calls",
+                text = "2 missed calls from 2 chats",
+                subText = null,
+                summaryText = null,
+                bigText = null,
+                conversationTitle = null,
+                isGroupSummary = false,
+                textLines = listOf(
+                    "Ali: Missed voice call",
+                    "Sara: Missed video call"
+                )
+            )
+        )
+        assertEquals(2, bundled.size)
+        assertEquals("Ali", bundled[0].entity.conversationTitle)
+        assertEquals("Sara", bundled[1].entity.conversationTitle)
+        assertTrue(bundled[0].entity.conversationId != bundled[1].entity.conversationId)
+    }
+
+    @Test
+    fun parseCallNotification_genericUntaggedCallingWithoutContact_returnsEmpty() {
+        val unknownCalling = NotificationParser.parseCallNotification(
+            RawNotificationData(
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                notificationKey = "0|com.whatsapp|203|null|1000",
+                notificationId = 203,
+                notificationTag = null,
+                postTime = 1700009200000L,
+                title = "WhatsApp",
+                text = "Calling...",
+                subText = null,
+                summaryText = null,
+                bigText = null,
+                conversationTitle = null,
+                isGroupSummary = false,
+                category = android.app.Notification.CATEGORY_CALL,
+                isOngoing = true
+            )
+        )
+        assertTrue(unknownCalling.isEmpty())
+    }
+
+    @Test
+    fun parseCallNotification_normalChatMessagesWithMissedOrCallingWords_areNotHijacked() {
+        val missedBusMsg = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|301|ali|1000",
+            notificationId = 301,
+            notificationTag = "ali",
+            postTime = 1700009300000L,
+            title = "Ali",
+            text = "I missed the class today",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Ali",
+            isGroupSummary = false,
+            messagingStyleMessages = listOf(ParsedMessagingMessage("Ali", "I missed the class today", 1700009300000L))
+        )
+        val callingMsg = missedBusMsg.copy(
+            notificationId = 302,
+            text = "Calling you in 5 mins, join video chat",
+            messagingStyleMessages = listOf(ParsedMessagingMessage("Ali", "Calling you in 5 mins, join video chat", 1700009310000L))
+        )
+
+        assertTrue(NotificationParser.parseCallNotification(missedBusMsg).isEmpty())
+        assertTrue(NotificationParser.parseCallNotification(callingMsg).isEmpty())
+        assertEquals("I missed the class today", NotificationParser.parseRawData(missedBusMsg).single().messageText)
+        assertEquals("Calling you in 5 mins, join video chat", NotificationParser.parseRawData(callingMsg).single().messageText)
+    }
+
+    @Test
+    fun parseRawData_instagramFriendWithUnderscoreHandle_isNotDroppedAsSelf() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+            notificationKey = "0|com.instagram.android|401|ig_zain|1000",
+            notificationId = 401,
+            notificationTag = "ig_zain",
+            postTime = 1700009400000L,
+            title = "_zain_",
+            text = "Bro kahan ho?",
+            subText = "_hammad_tahir",
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "_zain_",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            selfName = "_hammad_tahir",
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("_zain_", "Bro kahan ho?", 1700009400000L)
+            )
+        )
+
+        val parsed = NotificationParser.parseRawData(raw).single()
+        assertEquals("_zain_", parsed.conversationTitle)
+        assertEquals("_zain_", parsed.senderName)
+        assertEquals("Bro kahan ho?", parsed.messageText)
+        assertFalse(parsed.isGroup)
+    }
+
+    @Test
+    fun parseRawData_instagramGroupChatWithIdenticalTitleAndConversationTitle_preservesGroupName() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+            notificationKey = "0|com.instagram.android|501|ig_direct|1000",
+            notificationId = 501,
+            notificationTag = "ig_direct",
+            postTime = 1700009500000L,
+            title = "College Squad",
+            text = "Check this",
+            subText = "_hammad_tahir",
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "College Squad",
+            isGroupSummary = false,
+            isGroupConversation = true,
+            selfName = "_hammad_tahir",
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("ali_k", "Notes share kr do", 1700009500000L),
+                ParsedMessagingMessage("bilal_r", "Done", 1700009502000L)
+            )
+        )
+
+        val results = NotificationParser.parseRawData(raw)
+        assertEquals(2, results.size)
+        assertTrue(results.all { it.conversationTitle == "College Squad" && it.isGroup && it.groupTitle == "College Squad" })
+    }
+
+    @Test
+    fun parseRawData_multiChatSummaryWithChatCountSubText_keepsSendersSeparateNotGroup() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|0|null|1000",
+            notificationId = 0,
+            notificationTag = null,
+            postTime = 1700009600000L,
+            title = "WhatsApp",
+            text = "2 messages from 2 chats",
+            subText = "2 chats",
+            summaryText = "2 messages from 2 chats",
+            bigText = null,
+            conversationTitle = "WhatsApp",
+            isGroupSummary = true,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Dani", "Hello", 1700009590000L),
+                ParsedMessagingMessage("Hamza", "Kaise ho", 1700009595000L)
+            )
+        )
+
+        val results = NotificationParser.parseRawData(raw)
+        assertEquals(2, results.size)
+        assertEquals("Dani", results[0].conversationTitle)
+        assertFalse(results[0].isGroup)
+        assertEquals("Hamza", results[1].conversationTitle)
+        assertFalse(results[1].isGroup)
+    }
+
+    @Test
+    fun parseRawData_inboxSummaryWithGroupAtSyntax_routesGroupAndDmSeparately() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|0|null|1000",
+            notificationId = 0,
+            notificationTag = null,
+            postTime = 1700009700000L,
+            title = "WhatsApp",
+            text = "2 messages from 2 chats",
+            subText = "2 chats",
+            summaryText = "2 messages from 2 chats",
+            bigText = null,
+            conversationTitle = null,
+            isGroupSummary = true,
+            textLines = listOf(
+                "Dani: Normal DM",
+                "Ali @ Work Group: Check deploy"
+            )
+        )
+
+        val results = NotificationParser.parseRawData(raw)
+        assertEquals(2, results.size)
+        assertEquals("Dani", results[0].conversationTitle)
+        assertFalse(results[0].isGroup)
+        assertEquals("Work Group", results[1].conversationTitle)
+        assertEquals("Ali", results[1].senderName)
+        assertTrue(results[1].isGroup)
+        assertEquals("Work Group", results[1].groupTitle)
+    }
+
+    @Test
+    fun parseRawData_singleNotificationWithGenericConvTitle_usesSenderInsteadOfFakeGroup() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|10|chat|1000",
+            notificationId = 10,
+            notificationTag = null,
+            postTime = 1700009800000L,
+            title = "Dani",
+            text = "Meeting: 5pm sharp",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "WhatsApp",
+            isGroupSummary = false,
+            isGroupConversation = false
+        )
+
+        val parsed = NotificationParser.parseRawData(raw).single()
+        assertEquals("Dani", parsed.conversationTitle)
+        assertEquals("Dani", parsed.senderName)
+        assertEquals("Meeting: 5pm sharp", parsed.messageText)
+        assertFalse(parsed.isGroup)
+    }
+
+    @Test
+    fun parseRawData_whatsAppGroupAtFormatInTitle_routesToGroupWithoutSplittingMember() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|11|grp|1000",
+            notificationId = 11,
+            notificationTag = "grp",
+            postTime = 1700009900000L,
+            title = "Fawad FDC @ Fdc batch 25-29",
+            text = "ajao yar karachi for real yar",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = null,
+            isGroupSummary = false
+        )
+
+        val parsed = NotificationParser.parseRawData(raw).single()
+        assertEquals("Fdc batch 25-29", parsed.conversationTitle)
+        assertEquals("Fawad FDC", parsed.senderName)
+        assertTrue(parsed.isGroup)
+        assertEquals("Fdc batch 25-29", parsed.groupTitle)
+        assertEquals("ajao yar karachi for real yar", parsed.messageText)
+    }
+
+    @Test
+    fun parseRawData_whatsAppGroupMessagingStyleSenderWithAtGroup_stripsGroupSuffixFromSender() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|12|grp3|1000",
+            notificationId = 12,
+            notificationTag = "grp3",
+            postTime = 1700009910000L,
+            title = "3 idiots 🌚 except Hammad",
+            text = "Ok bro",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "3 idiots 🌚 except Hammad",
+            isGroupSummary = false,
+            isGroupConversation = true,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Aoun Abbas DSU 2 @ 3 idiots 🌚 except Hammad", "Ok bro", 1700009910000L)
+            )
+        )
+
+        val parsed = NotificationParser.parseRawData(raw).single()
+        assertEquals("3 idiots 🌚 except Hammad", parsed.conversationTitle)
+        assertEquals("Aoun Abbas DSU 2", parsed.senderName)
+        assertTrue(parsed.isGroup)
+    }
+
+    @Test
+    fun parseRawData_instagramKnownSelfHandleWithoutSubText_routesToPeerInsteadOfDuplicateSelfChat() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+            notificationKey = "0|com.instagram.android|13|ig|1000",
+            notificationId = 13,
+            notificationTag = "ig",
+            postTime = 1700009920000L,
+            title = "_hammad_tahir",
+            text = "Sent a voice message.",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "_hammad_tahir",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("hania", "Sent a voice message.", 1700009920000L)
+            ),
+            extraSelfNames = setOf("_hammad_tahir")
+        )
+
+        val parsed = NotificationParser.parseRawData(raw).single()
+        assertEquals("hania", parsed.conversationTitle)
+        assertEquals("hania", parsed.senderName)
+        assertEquals("Sent a voice message.", parsed.messageText)
+        assertFalse(parsed.isGroup)
+    }
+
+    @Test
+    fun parseRawData_instagramNonSummaryMultiSenderMessagingStyle_separatesChatsInsteadOfMerging() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+            notificationKey = "0|com.instagram.android|14|ig|1000",
+            notificationId = 14,
+            notificationTag = "ig",
+            postTime = 1700009930000L,
+            title = "Instagram",
+            text = "2 new messages",
+            subText = "_hammad_tahir",
+            summaryText = null,
+            bigText = null,
+            conversationTitle = null,
+            isGroupSummary = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("hania", "Hi", 1700009925000L),
+                ParsedMessagingMessage("sara_k", "Hello", 1700009930000L)
+            )
+        )
+
+        val results = NotificationParser.parseRawData(raw)
+        assertEquals(2, results.size)
+        assertEquals("hania", results[0].conversationTitle)
+        assertFalse(results[0].isGroup)
+        assertEquals("sara_k", results[1].conversationTitle)
+        assertFalse(results[1].isGroup)
+        assertTrue(results[0].conversationId != results[1].conversationId)
+    }
+
+    @Test
+    fun parseRawData_instagramSpaceActionWithoutColonUnderSelfHandle_extractsPeer() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+            notificationKey = "0|com.instagram.android|15|ig|1000",
+            notificationId = 15,
+            notificationTag = "ig",
+            postTime = 1700009940000L,
+            title = "_hammad_tahir",
+            text = "sara_k sent a voice message.",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = null,
+            isGroupSummary = false,
+            extraSelfNames = setOf("_hammad_tahir")
+        )
+
+        val parsed = NotificationParser.parseRawData(raw).single()
+        assertEquals("sara_k", parsed.conversationTitle)
+        assertEquals("sara_k", parsed.senderName)
+        assertEquals("Sent a voice message.", parsed.messageText)
+        assertFalse(parsed.isGroup)
+    }
+
+    @Test
+    fun parseRawData_instagramReelUnderSelfHandleWithPeopleListAndNoSubText_routesToReelSender() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+            notificationKey = "0|com.instagram.android|16|ig|1000",
+            notificationId = 16,
+            notificationTag = "ig",
+            postTime = 1700009950000L,
+            title = "_hammad_tahir",
+            text = "Sent you a reel",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "_hammad_tahir",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            extraSelfNames = setOf("_hammad_tahir"),
+            extraPeopleNames = listOf("zain_k")
+        )
+
+        val parsed = NotificationParser.parseRawData(raw).single()
+        assertEquals("zain_k", parsed.conversationTitle)
+        assertEquals("zain_k", parsed.senderName)
+        assertEquals("Sent you a reel", parsed.messageText)
+        assertFalse(parsed.isGroup)
+    }
+
+    @Test
+    fun parseRawData_instagramMessagingStyleReelWithUnderscoreSelfConvTitleAndNoSubText_usesSenderName() {
+        val raw = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+            notificationKey = "0|com.instagram.android|17|ig|1000",
+            notificationId = 17,
+            notificationTag = "ig",
+            postTime = 1700009960000L,
+            title = "_hammad_tahir",
+            text = "Sent you a reel",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "_hammad_tahir",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("bilal_r", "Sent you a reel", 1700009960000L)
+            )
+        )
+
+        val parsed = NotificationParser.parseRawData(raw).single()
+        assertEquals("bilal_r", parsed.conversationTitle)
+        assertEquals("bilal_r", parsed.senderName)
+        assertEquals("Sent you a reel", parsed.messageText)
+        assertFalse(parsed.isGroup)
+    }
 }

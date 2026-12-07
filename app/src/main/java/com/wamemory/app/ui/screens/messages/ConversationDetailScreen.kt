@@ -12,7 +12,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,12 +31,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.paging.LoadState
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.compose.itemKey
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -46,9 +52,13 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -56,33 +66,41 @@ import androidx.compose.material3.TextButton
 import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wamemory.app.ui.components.AvatarPreviewDialog
+import com.wamemory.app.ui.components.ContactAvatar
 import com.wamemory.app.ui.components.PlatformBadge
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
-import coil.compose.SubcomposeAsyncImage
-import coil.request.ImageRequest
+import com.wamemory.app.data.local.dao.ConversationDetailStats
+import com.wamemory.app.data.local.entity.MediaFileEntity
 import com.wamemory.app.data.local.entity.NotificationMessageEntity
 import com.wamemory.app.ui.components.MessageBubble
+import com.wamemory.app.ui.components.VoiceNotePlayer
 import com.wamemory.app.util.AvatarHelper
+import com.wamemory.app.util.DateFormatters
+import kotlinx.coroutines.flow.first
+import com.wamemory.app.ui.theme.AiBlue
+import com.wamemory.app.ui.theme.AiTeal
 import com.wamemory.app.ui.theme.CharcoalBorder
 import com.wamemory.app.ui.theme.CharcoalDarkest
 import com.wamemory.app.ui.theme.CharcoalSurface
@@ -96,16 +114,16 @@ import com.wamemory.app.ui.theme.TextPrimary
 import com.wamemory.app.ui.theme.TextSecondary
 import com.wamemory.app.ui.theme.TealAccent
 import com.wamemory.app.ui.theme.WhatsAppGreen
+import coil.compose.SubcomposeAsyncImage
+import coil.request.ImageRequest
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
-import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ConversationDetailScreen(
     conversationTitle: String,
     packageName: String? = null,
+    conversationId: String = "",
     targetMessageId: Long? = null,
     viewModel: MessagesViewModel,
     onNavigateBack: () -> Unit,
@@ -114,14 +132,39 @@ fun ConversationDetailScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    // Sorted off the main thread; null = not loaded yet (prevents empty-state flash during slide-in)
-    val loadedMessages: List<NotificationMessageEntity>? by remember(conversationTitle, packageName) {
-        viewModel.getMessagesFlow(conversationTitle, packageName)
-            .map { list -> list.sortedWith(NotificationMessageEntity.OLDEST_FIRST_COMPARATOR) }
-            .flowOn(kotlinx.coroutines.Dispatchers.Default)
-    }.collectAsStateWithLifecycle(initialValue = null)
-    val isLoaded = loadedMessages != null
-    val messages: List<NotificationMessageEntity> = loadedMessages ?: emptyList()
+    var isSearchOpen by remember { mutableStateOf(false) }
+    var inChatSearchQuery by remember { mutableStateOf("") }
+    var debouncedSearchQuery by remember { mutableStateOf("") }
+    var chatFilter by rememberSaveable { mutableStateOf("ALL") } // "ALL", "DELETED", "EDITED"
+
+    LaunchedEffect(inChatSearchQuery) {
+        if (inChatSearchQuery.isBlank()) {
+            debouncedSearchQuery = ""
+        } else {
+            kotlinx.coroutines.delay(180L)
+            debouncedSearchQuery = inChatSearchQuery
+        }
+    }
+
+    val pagedMessages = remember(conversationId, conversationTitle, packageName, chatFilter, debouncedSearchQuery) {
+        viewModel.getPagedMessagesFlow(
+            conversationId = conversationId,
+            conversationTitle = conversationTitle,
+            packageName = packageName,
+            filterMode = chatFilter,
+            query = debouncedSearchQuery
+        )
+    }.collectAsLazyPagingItems()
+
+    val detailStats by remember(conversationId, conversationTitle, packageName) {
+        viewModel.getConversationDetailStats(conversationId, conversationTitle, packageName)
+    }.collectAsStateWithLifecycle(initialValue = ConversationDetailStats(0, 0, 0))
+
+    val isLoaded by remember {
+        derivedStateOf {
+            pagedMessages.itemCount > 0 || pagedMessages.loadState.refresh !is LoadState.Loading
+        }
+    }
     val bookmarkedMessageIds by viewModel.bookmarkedMessageIds.collectAsStateWithLifecycle()
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
     var showVideoHelpDialog by remember { mutableStateOf(false) }
@@ -129,7 +172,13 @@ fun ConversationDetailScreen(
     var isScanningFolders by remember { mutableStateOf(false) }
     var pendingVideoMessage by remember { mutableStateOf<NotificationMessageEntity?>(null) }
     var pendingVideoFile by remember { mutableStateOf<File?>(null) }
+    var activeAudioMedia by remember { mutableStateOf<MediaFileEntity?>(null) }
     var showAvatarPreview by remember { mutableStateOf(false) }
+    var showCatchMeUpSheet by remember { mutableStateOf(false) }
+    var catchMeUpWindow by remember { mutableStateOf(MessagesViewModel.CatchMeUpWindow.LAST_24H) }
+    var scrollTargetMessageId by remember(targetMessageId) { mutableStateOf(targetMessageId) }
+    val catchMeUpSummary by viewModel.catchMeUpSummary.collectAsStateWithLifecycle()
+    val isSummarizing by viewModel.isSummarizing.collectAsStateWithLifecycle()
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -169,64 +218,26 @@ fun ConversationDetailScreen(
         }
     }
 
-    LaunchedEffect(conversationTitle, packageName) {
-        // Wait for the slide-in transition to finish so the DB write (unread reset)
-        // doesn't re-render the list screen behind us mid-animation
-        kotlinx.coroutines.delay(420)
-        viewModel.selectConversation(conversationTitle, packageName)
+    LaunchedEffect(conversationId, conversationTitle, packageName) {
+        kotlinx.coroutines.delay(150)
+        viewModel.selectConversation(conversationTitle, packageName, conversationId)
     }
 
     val firstLetter = remember(conversationTitle) {
         conversationTitle.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: ""
     }
-    val activePkg = packageName ?: messages.firstOrNull()?.packageName
-    val avatarFile = remember(conversationTitle, activePkg, messages.lastOrNull()?.timestamp) {
+    val firstLoadedMessage = if (pagedMessages.itemCount > 0) pagedMessages.peek(0) else null
+    val activePkg = packageName ?: firstLoadedMessage?.packageName
+    val isGroupChat = firstLoadedMessage?.isGroup == true
+    val avatarVersion by AvatarHelper.avatarVersion.collectAsStateWithLifecycle()
+    val avatarFile = remember(conversationTitle, activePkg, avatarVersion) {
         AvatarHelper.getAvatarFile(context, conversationTitle, activePkg)
     }
-    val sortedMessages = messages
-    val chatStats = remember(sortedMessages) { conversationStats(sortedMessages) }
 
-    var isSearchOpen by remember { mutableStateOf(false) }
-    var inChatSearchQuery by remember { mutableStateOf("") }
-    var chatFilter by rememberSaveable { mutableStateOf("ALL") } // "ALL", "DELETED", "EDITED"
-
-    val deletedCount = remember(messages) {
-        messages.count {
-            NotificationMessageEntity.isDeletedNotice(it.status, it.mediaTypeHint, it.messageText)
-        }
-    }
-    val editedCount = remember(messages) {
-        messages.count {
-            it.isEdited || it.status == NotificationMessageEntity.STATUS_EDITED ||
-                !it.originalText.isNullOrBlank() ||
-                it.messageText.contains("edited", ignoreCase = true)
-        }
-    }
-
-    val filteredByStatus = remember(messages, chatFilter) {
-        when (chatFilter) {
-            "DELETED" -> messages.filter {
-                NotificationMessageEntity.isDeletedNotice(it.status, it.mediaTypeHint, it.messageText)
-            }
-            "EDITED" -> messages.filter {
-                it.isEdited || it.status == NotificationMessageEntity.STATUS_EDITED ||
-                    !it.originalText.isNullOrBlank() ||
-                    it.messageText.contains("edited", ignoreCase = true)
-            }
-            else -> messages
-        }
-    }
-
-    val displayedMessages = remember(filteredByStatus, inChatSearchQuery) {
-        if (inChatSearchQuery.isBlank()) {
-            filteredByStatus
-        } else {
-            filteredByStatus.filter { msg ->
-                msg.messageText.contains(inChatSearchQuery, ignoreCase = true) ||
-                    msg.senderName.contains(inChatSearchQuery, ignoreCase = true)
-            }
-        }
-    }
+    val totalCount = detailStats.totalCount
+    val deletedCount = detailStats.deletedCount
+    val editedCount = detailStats.editedCount
+    val callsCount = detailStats.callsCount
 
     Column(
         modifier = modifier
@@ -353,46 +364,14 @@ fun ConversationDetailScreen(
                             ),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (avatarFile != null && avatarFile.exists()) {
-                            val imageRequest = remember(avatarFile.absolutePath, avatarFile.lastModified()) {
-                                ImageRequest.Builder(context)
-                                    .data(avatarFile)
-                                    .memoryCacheKey("${avatarFile.absolutePath}_${avatarFile.lastModified()}")
-                                    .diskCacheKey("${avatarFile.absolutePath}_${avatarFile.lastModified()}")
-                                    .build()
-                            }
-                            SubcomposeAsyncImage(
-                                model = imageRequest,
-                                contentDescription = "Profile picture for $conversationTitle",
-                                contentScale = ContentScale.Crop,
-                                filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
-                                modifier = Modifier.fillMaxSize(),
-                                error = {
-                                    if (firstLetter.isNotBlank()) {
-                                        Text(
-                                            text = firstLetter,
-                                            color = TextPrimary,
-                                            fontSize = 15.sp,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                    }
-                                }
-                            )
-                        } else if (firstLetter.isNotBlank()) {
-                            Text(
-                                text = firstLetter,
-                                color = TextPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.Person,
-                                contentDescription = null,
-                                tint = TextSecondary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
+                        ContactAvatar(
+                            avatarFile = avatarFile,
+                            conversationTitle = conversationTitle,
+                            isGroup = isGroupChat,
+                            firstLetter = firstLetter,
+                            letterFontSizeSp = 15f,
+                            iconSizeDp = 18
+                        )
                     }
 
                     // Official Platform Badge on avatar corner
@@ -419,6 +398,8 @@ fun ConversationDetailScreen(
                             fontWeight = FontWeight.SemiBold,
                             color = TextPrimary,
                             maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
@@ -430,19 +411,63 @@ fun ConversationDetailScreen(
                     }
                     Text(
                         text = if (inChatSearchQuery.isNotBlank()) {
-                            "${displayedMessages.size} matching"
+                            "${pagedMessages.itemCount} matching"
                         } else {
-                            "${messages.size} messages"
+                            "$totalCount messages"
                         },
                         fontSize = 11.5.sp,
-                        color = TextSecondary
+                        color = TextSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(6.dp))
+
+                // Catch Me Up pill button (Offline extractive summary)
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(AiTeal.copy(alpha = 0.16f), AiBlue.copy(alpha = 0.10f))
+                            )
+                        )
+                        .border(0.75.dp, AiTeal.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                        .clickable {
+                            showCatchMeUpSheet = true
+                            viewModel.summarizeConversation(
+                                conversationId = conversationId.ifBlank { firstLoadedMessage?.conversationId ?: "" },
+                                conversationTitle = conversationTitle,
+                                packageName = activePkg,
+                                window = catchMeUpWindow
+                            )
+                        }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = "Catch Me Up",
+                        tint = AiTeal,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Summary",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = AiTeal,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
 
                 // Search-in-chat action
                 IconButton(
                     onClick = { isSearchOpen = true },
-                    modifier = Modifier.size(48.dp)
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Search,
@@ -455,7 +480,7 @@ fun ConversationDetailScreen(
                 // Delete conversation action
                 IconButton(
                     onClick = { showDeleteConfirmDialog = true },
-                    modifier = Modifier.size(48.dp)
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.DeleteOutline,
@@ -467,18 +492,19 @@ fun ConversationDetailScreen(
             }
         }
 
-        // --- In-Chat Quick Filter Toggle (All / Deleted / Edited) ---
+        // --- In-Chat Quick Filter Toggle (All / Deleted / Edited / Calls) ---
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(CharcoalSurface)
+                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 14.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             InChatFilterToggleChip(
                 label = "All",
-                count = messages.size,
+                count = totalCount,
                 selected = chatFilter == "ALL",
                 accentColor = WhatsAppGreen,
                 onClick = { chatFilter = "ALL" }
@@ -499,13 +525,21 @@ fun ConversationDetailScreen(
                 dotColor = StatusEdited,
                 onClick = { chatFilter = "EDITED" }
             )
+            InChatFilterToggleChip(
+                label = "Calls",
+                count = callsCount,
+                selected = chatFilter == "CALLS",
+                accentColor = Color(0xFF14B8A6),
+                dotColor = Color(0xFF14B8A6),
+                onClick = { chatFilter = "CALLS" }
+            )
         }
 
         HorizontalDivider(thickness = 0.5.dp, color = DividerColor)
 
         if (!isLoaded) {
             Box(modifier = Modifier.fillMaxSize())
-        } else if (displayedMessages.isEmpty()) {
+        } else if (pagedMessages.itemCount == 0) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -528,6 +562,7 @@ fun ConversationDetailScreen(
                     val emptyChatMsg = when (chatFilter) {
                         "DELETED" -> "No deleted messages found in this chat."
                         "EDITED" -> "No edited messages found in this chat."
+                        "CALLS" -> "No call logs recorded in this chat."
                         else -> "No messages archived yet in this chat."
                     }
                     Text(
@@ -538,37 +573,46 @@ fun ConversationDetailScreen(
                 }
             }
         } else {
-            val targetIdx = remember(targetMessageId, displayedMessages) {
-                if (targetMessageId != null) {
-                    displayedMessages.indexOfFirst { it.id == targetMessageId }.takeIf { it >= 0 }
-                } else null
-            }
-            val initialIndex = remember {
-                targetIdx ?: (displayedMessages.size - 1).coerceAtLeast(0)
-            }
-            val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
-            var lastCount by remember { mutableStateOf(displayedMessages.size) }
+            val listState = rememberLazyListState()
             var highlightedMessageId by remember { mutableStateOf<Long?>(null) }
 
-            LaunchedEffect(targetMessageId, targetIdx) {
-                if (targetMessageId != null && targetIdx != null) {
-                    highlightedMessageId = targetMessageId
-                    listState.animateScrollToItem(targetIdx)
-                    kotlinx.coroutines.delay(1500)
-                    highlightedMessageId = null
+            LaunchedEffect(scrollTargetMessageId, conversationId, conversationTitle, packageName) {
+                val activeTargetId = scrollTargetMessageId
+                if (activeTargetId != null && activeTargetId > 0L) {
+                    val estimatedPos = viewModel.getMessagePositionDesc(conversationId, conversationTitle, packageName, activeTargetId)
+                    var attempts = 0
+                    while (attempts < 25) {
+                        val loadedCount = pagedMessages.itemCount
+                        val matchedIdx = (0 until loadedCount).firstOrNull { pagedMessages.peek(it)?.id == activeTargetId }
+                        if (matchedIdx != null) {
+                            highlightedMessageId = activeTargetId
+                            listState.animateScrollToItem(matchedIdx + 1)
+                            kotlinx.coroutines.delay(1500)
+                            highlightedMessageId = null
+                            break
+                        }
+                        if (loadedCount > 0 && loadedCount <= estimatedPos) {
+                            // Touch last loaded item to trigger Paging append for deeper scroll
+                            pagedMessages[loadedCount - 1]
+                        }
+                        if (loadedCount > 0 && pagedMessages.loadState.append.endOfPaginationReached) {
+                            break
+                        }
+                        attempts++
+                        kotlinx.coroutines.delay(120)
+                    }
                 }
             }
 
-            LaunchedEffect(displayedMessages.size) {
-                if (targetMessageId == null && displayedMessages.size > lastCount) {
-                    listState.animateScrollToItem(displayedMessages.size)
-                }
-                lastCount = displayedMessages.size
-            }
-
-            val deletedIndices = remember(displayedMessages) {
-                displayedMessages.mapIndexedNotNull { idx, msg ->
-                    if (NotificationMessageEntity.isDeletedNotice(msg.status, msg.mediaTypeHint, msg.messageText)) idx else null
+            val loadedDeletedIndices by remember {
+                derivedStateOf {
+                    val count = pagedMessages.itemCount
+                    (0 until count).mapNotNull { idx ->
+                        val msg = pagedMessages.peek(idx) ?: return@mapNotNull null
+                        if (NotificationMessageEntity.isDeletedNotice(msg.status, msg.mediaTypeHint, msg.messageText)) {
+                            idx + 1
+                        } else null
+                    }
                 }
             }
             val coroutineScope = rememberCoroutineScope()
@@ -577,80 +621,169 @@ fun ConversationDetailScreen(
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     state = listState,
-                    reverseLayout = false
+                    reverseLayout = true
                 ) {
-                    itemsIndexed(displayedMessages, key = { _, message -> message.id }) { index, message ->
-                        val previous = displayedMessages.getOrNull(index - 1)
-                        if (previous == null || !isSameCalendarDay(previous.timestamp, message.timestamp)) {
-                            MessageDateSeparator(timestamp = message.timestamp)
-                        }
-                        MessageBubble(
-                            message = message,
-                            isHighlighted = message.id == highlightedMessageId,
-                            modifier = Modifier.animateItem(
-                                fadeInSpec = tween(180),
-                                fadeOutSpec = tween(140),
-                                placementSpec = spring(stiffness = 700f, dampingRatio = 0.85f)
-                            ),
-                            onDelete = { viewModel.deleteMessage(it) },
-                            isBookmarked = message.id in bookmarkedMessageIds,
-                            onBookmarkChange = { bookmarked -> viewModel.setMessageBookmarked(message.id, bookmarked) },
-                            onViewImage = { msg, file ->
-                                if (file != null && file.exists() && file.length() > 0L) {
-                                    onNavigateToImageViewer(-1L, file.absolutePath)
-                                } else {
-                                    viewModel.findViewableImage(msg) { realImagePath, noFolder ->
-                                        if (!realImagePath.isNullOrBlank()) {
-                                            onNavigateToImageViewer(-1L, realImagePath)
-                                        } else {
-                                            val isViewOnce = msg.messageText.contains("①") || msg.messageText.contains("view once", ignoreCase = true)
-                                            val messageToast = when {
-                                                isViewOnce -> "WhatsApp View Once media is encrypted and not previewed in notifications"
-                                                noFolder -> "Connect WhatsApp folder in Settings to view photos"
-                                                else -> "Photo was deleted before download could complete"
-                                            }
-                                            android.widget.Toast.makeText(
-                                                context,
-                                                messageToast,
-                                                android.widget.Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
-                                    }
-                                }
-                            },
-                            onPlayVideo = { msg, file ->
-                                val isRealVideo = file != null && (
-                                    file.name.endsWith(".mp4", ignoreCase = true) ||
-                                    file.name.endsWith(".mkv", ignoreCase = true) ||
-                                    file.name.endsWith(".3gp", ignoreCase = true) ||
-                                    file.name.endsWith(".mov", ignoreCase = true) ||
-                                    file.name.endsWith(".avi", ignoreCase = true)
-                                )
-                                if (isRealVideo) {
-                                    onNavigateToVideoPlayer(-1L, file!!.absolutePath)
-                                } else {
-                                    pendingVideoMessage = msg
-                                    pendingVideoFile = file
-                                    android.widget.Toast.makeText(context, "Checking video...", android.widget.Toast.LENGTH_SHORT).show()
-                                    viewModel.findPlayableVideo(msg) { realVideoPath, noFolder ->
-                                        if (!realVideoPath.isNullOrBlank()) {
-                                            onNavigateToVideoPlayer(-1L, realVideoPath)
-                                        } else {
-                                            videoHelpNoFolder = noFolder
-                                            showVideoHelpDialog = true
-                                        }
-                                    }
-                                }
-                            }
-                        )
-                    }
-                    item {
+                    item(key = "bottom_spacer") {
                         Spacer(modifier = Modifier.height(72.dp))
+                    }
+
+                    items(
+                        count = pagedMessages.itemCount,
+                        key = pagedMessages.itemKey { it.id }
+                    ) { index ->
+                        val message = pagedMessages[index] ?: return@items
+                        val olderMessage = if (index + 1 < pagedMessages.itemCount) {
+                            pagedMessages.peek(index + 1)
+                        } else null
+                        val showDateSeparator = remember(message.id, olderMessage?.timestamp, message.timestamp) {
+                            olderMessage == null || !DateFormatters.isSameCalendarDay(olderMessage.timestamp, message.timestamp)
+                        }
+
+                        Column {
+                            if (showDateSeparator) {
+                                MessageDateSeparator(timestamp = message.timestamp)
+                            }
+                            MessageBubble(
+                                message = message,
+                                isHighlighted = message.id == highlightedMessageId,
+                                onDelete = { viewModel.deleteMessage(it) },
+                                isBookmarked = message.id in bookmarkedMessageIds,
+                                onBookmarkChange = { bookmarked -> viewModel.setMessageBookmarked(message.id, bookmarked) },
+                                isProtected = message.isProtected,
+                                onProtectChange = { protect ->
+                                    viewModel.toggleMessageProtected(message.id, protect)
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        if (protect) "Protected in Keep Forever Vault" else "Removed from Vault protection",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                onViewImage = { msg, file ->
+                                    if (file != null && file.exists() && file.length() > 0L) {
+                                        onNavigateToImageViewer(-1L, file.absolutePath)
+                                    } else {
+                                        viewModel.findViewableImage(msg) { realImagePath, noFolder ->
+                                            if (!realImagePath.isNullOrBlank()) {
+                                                onNavigateToImageViewer(-1L, realImagePath)
+                                            } else {
+                                                val isViewOnce = msg.isViewOnce ||
+                                                    msg.messageText.contains("①") ||
+                                                    msg.messageText.contains("view once", ignoreCase = true)
+                                                val messageToast = when {
+                                                    isViewOnce -> "WhatsApp View Once preview was not exposed in the notification"
+                                                    noFolder -> "Connect WhatsApp folder in Settings to view photos"
+                                                    else -> "Photo was deleted before download could complete"
+                                                }
+                                                android.widget.Toast.makeText(
+                                                    context,
+                                                    messageToast,
+                                                    android.widget.Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        }
+                                    }
+                                },
+                                onPlayVideo = { msg, file ->
+                                    val isRealVideo = file != null && (
+                                        file.name.endsWith(".mp4", ignoreCase = true) ||
+                                        file.name.endsWith(".mkv", ignoreCase = true) ||
+                                        file.name.endsWith(".3gp", ignoreCase = true) ||
+                                        file.name.endsWith(".mov", ignoreCase = true) ||
+                                        file.name.endsWith(".avi", ignoreCase = true)
+                                    )
+                                    if (isRealVideo) {
+                                        onNavigateToVideoPlayer(-1L, file!!.absolutePath)
+                                    } else {
+                                        pendingVideoMessage = msg
+                                        pendingVideoFile = file
+                                        android.widget.Toast.makeText(context, "Checking video...", android.widget.Toast.LENGTH_SHORT).show()
+                                        viewModel.findPlayableVideo(msg) { realVideoPath, noFolder ->
+                                            if (!realVideoPath.isNullOrBlank()) {
+                                                onNavigateToVideoPlayer(-1L, realVideoPath)
+                                            } else {
+                                                videoHelpNoFolder = noFolder
+                                                showVideoHelpDialog = true
+                                            }
+                                        }
+                                    }
+                                },
+                                onPlayAudio = { msg, file ->
+                                    if (file != null && file.exists() && file.length() > 0L) {
+                                        activeAudioMedia = MediaFileEntity(
+                                            id = file.absolutePath.hashCode().toLong(),
+                                            uriString = Uri.fromFile(file).toString(),
+                                            fileName = file.name,
+                                            mimeType = "audio/*",
+                                            fileSizeBytes = file.length(),
+                                            dateAddedMillis = file.lastModified(),
+                                            mediaType = MediaFileEntity.TYPE_AUDIO,
+                                            isArchivedToPrivate = true,
+                                            privateStoragePath = file.absolutePath,
+                                            checksumSha256 = ""
+                                        )
+                                    } else {
+                                        android.widget.Toast.makeText(context, "Finding voice note...", android.widget.Toast.LENGTH_SHORT).show()
+                                        viewModel.findPlayableAudio(msg) { audioPath, noFolder ->
+                                            val resolvedMedia: MediaFileEntity? = when {
+                                                audioPath.isNullOrBlank() -> null
+                                                audioPath.startsWith("content://") -> {
+                                                    val decodedName = Uri.parse(audioPath).lastPathSegment
+                                                        ?.substringAfterLast('/')
+                                                        ?: "Voice Note"
+                                                    MediaFileEntity(
+                                                        id = audioPath.hashCode().toLong(),
+                                                        uriString = audioPath,
+                                                        fileName = decodedName,
+                                                        mimeType = "audio/*",
+                                                        fileSizeBytes = 0L,
+                                                        dateAddedMillis = msg.timestamp,
+                                                        mediaType = MediaFileEntity.TYPE_AUDIO,
+                                                        isArchivedToPrivate = false,
+                                                        privateStoragePath = null,
+                                                        checksumSha256 = ""
+                                                    )
+                                                }
+                                                else -> {
+                                                    val audioFile = File(audioPath)
+                                                    if (audioFile.exists() && audioFile.length() > 0L) {
+                                                        MediaFileEntity(
+                                                            id = audioFile.absolutePath.hashCode().toLong(),
+                                                            uriString = Uri.fromFile(audioFile).toString(),
+                                                            fileName = audioFile.name,
+                                                            mimeType = "audio/*",
+                                                            fileSizeBytes = audioFile.length(),
+                                                            dateAddedMillis = audioFile.lastModified(),
+                                                            mediaType = MediaFileEntity.TYPE_AUDIO,
+                                                            isArchivedToPrivate = true,
+                                                            privateStoragePath = audioFile.absolutePath,
+                                                            checksumSha256 = ""
+                                                        )
+                                                    } else null
+                                                }
+                                            }
+                                            if (resolvedMedia != null) {
+                                                activeAudioMedia = resolvedMedia
+                                            } else {
+                                                val toastText = when {
+                                                    msg.packageName == NotificationMessageEntity.PKG_INSTAGRAM ->
+                                                        "Instagram voice note audio was not exposed in the notification"
+                                                    noFolder ->
+                                                        "Connect WhatsApp Media folder in Settings to archive voice notes"
+                                                    else ->
+                                                        "Voice note could not be found in WhatsApp Voice Notes"
+                                                }
+                                                android.widget.Toast.makeText(context, toastText, android.widget.Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
 
                 // Jump to next deleted message button (only when deleted messages exist)
-                if (deletedIndices.isNotEmpty()) {
+                if (deletedCount > 0) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
@@ -660,11 +793,15 @@ fun ConversationDetailScreen(
                             .background(CharcoalSurface)
                             .border(1.dp, StatusDeletedNotice.copy(alpha = 0.55f), RoundedCornerShape(24.dp))
                             .clickable {
-                                val currentVisible = listState.firstVisibleItemIndex
-                                val nextIndex = deletedIndices.firstOrNull { it > currentVisible }
-                                    ?: deletedIndices.first()
-                                coroutineScope.launch {
-                                    listState.animateScrollToItem(nextIndex)
+                                if (loadedDeletedIndices.isNotEmpty()) {
+                                    val currentVisible = listState.firstVisibleItemIndex
+                                    val nextIndex = loadedDeletedIndices.firstOrNull { it > currentVisible }
+                                        ?: loadedDeletedIndices.first()
+                                    coroutineScope.launch {
+                                        listState.animateScrollToItem(nextIndex)
+                                    }
+                                } else {
+                                    chatFilter = "DELETED"
                                 }
                             }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -715,7 +852,7 @@ fun ConversationDetailScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        viewModel.deleteConversation(conversationTitle, packageName)
+                        viewModel.deleteConversation(conversationTitle, packageName, conversationId)
                         showDeleteConfirmDialog = false
                         onNavigateBack()
                     },
@@ -854,23 +991,178 @@ fun ConversationDetailScreen(
         )
     }
 
+    activeAudioMedia?.let { audioMedia ->
+        AlertDialog(
+            onDismissRequest = { activeAudioMedia = null },
+            containerColor = CharcoalSurface,
+            title = {
+                Text(
+                    text = "Voice Note Player",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp
+                )
+            },
+            text = {
+                VoiceNotePlayer(media = audioMedia)
+            },
+            confirmButton = {
+                TextButton(onClick = { activeAudioMedia = null }) {
+                    Text("Close", color = WhatsAppGreen)
+                }
+            }
+        )
+    }
+
     if (showAvatarPreview) {
         AvatarPreviewDialog(
             conversationTitle = conversationTitle,
             packageName = activePkg,
-            isGroup = false,
+            isGroup = isGroupChat,
             firstLetter = firstLetter,
             avatarFile = avatarFile,
             onDismiss = { showAvatarPreview = false },
             onOpenChat = null
         )
     }
+
+    if (showCatchMeUpSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showCatchMeUpSheet = false },
+            containerColor = CharcoalSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = TealAccent, modifier = Modifier.size(20.dp))
+                    Text(
+                        text = "Catch Me Up (Offline)",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Key highlights extracted from local Int8 embeddings (MMR)",
+                    fontSize = 11.sp,
+                    color = TextMuted
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MessagesViewModel.CatchMeUpWindow.values().forEach { w ->
+                        val isSelected = catchMeUpWindow == w
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = {
+                                catchMeUpWindow = w
+                                viewModel.summarizeConversation(
+                                    conversationId = conversationId.ifBlank { firstLoadedMessage?.conversationId ?: "" },
+                                    conversationTitle = conversationTitle,
+                                    packageName = activePkg,
+                                    window = w
+                                )
+                            },
+                            label = { Text(w.label, fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = TealAccent.copy(alpha = 0.2f),
+                                selectedLabelColor = TealAccent,
+                                containerColor = CharcoalSurfaceVariant,
+                                labelColor = TextSecondary
+                            )
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (isSummarizing) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 28.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = TealAccent, modifier = Modifier.size(28.dp))
+                    }
+                } else {
+                    val highlights = catchMeUpSummary?.highlights.orEmpty()
+                    if (highlights.isEmpty()) {
+                        Text(
+                            text = "No indexed messages in this time window yet. Run AI Indexing in Settings to generate local embeddings.",
+                            fontSize = 13.sp,
+                            color = TextMuted,
+                            modifier = Modifier.padding(vertical = 18.dp)
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 320.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            highlights.forEach { bullet ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(CharcoalDarkest)
+                                        .clickable {
+                                            showCatchMeUpSheet = false
+                                            scrollTargetMessageId = bullet.messageId
+                                        }
+                                        .padding(10.dp)
+                                ) {
+                                    Column {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = bullet.senderName,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = WhatsAppGreen
+                                            )
+                                            Text(
+                                                text = DateFormatters.formatTime12h(bullet.timestamp),
+                                                fontSize = 10.5.sp,
+                                                color = TextMuted
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        Text(
+                                            text = bullet.text,
+                                            fontSize = 12.5.sp,
+                                            color = TextPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(18.dp))
+            }
+        }
+    }
 }
 
 @Composable
 private fun MessageDateSeparator(timestamp: Long) {
     val dateLabel = remember(timestamp) {
-        SimpleDateFormat("EEE, d MMM", Locale.getDefault()).format(Date(timestamp))
+        DateFormatters.formatDayHeader(timestamp)
     }
     Box(
         modifier = Modifier
@@ -889,44 +1181,6 @@ private fun MessageDateSeparator(timestamp: Long) {
         )
     }
 }
-
-private fun isSameCalendarDay(first: Long, second: Long): Boolean {
-    val formatter = SimpleDateFormat("yyyyMMdd", Locale.US)
-    return formatter.format(Date(first)) == formatter.format(Date(second))
-}
-
-private data class ConversationStats(
-    val total: Int,
-    val today: Int,
-    val week: Int,
-    val media: Int,
-    val firstTimestamp: Long,
-    val latestTimestamp: Long
-)
-
-private fun conversationStats(messages: List<NotificationMessageEntity>): ConversationStats {
-    val calendar = Calendar.getInstance()
-    calendar.set(Calendar.HOUR_OF_DAY, 0)
-    calendar.set(Calendar.MINUTE, 0)
-    calendar.set(Calendar.SECOND, 0)
-    calendar.set(Calendar.MILLISECOND, 0)
-    val todayStart = calendar.timeInMillis
-    val weekStart = todayStart - 6L * 24L * 60L * 60L * 1000L
-    return ConversationStats(
-        total = messages.size,
-        today = messages.count { it.timestamp >= todayStart },
-        week = messages.count { it.timestamp >= weekStart },
-        media = messages.count { !it.mediaTypeHint.isNullOrBlank() && it.mediaTypeHint != NotificationMessageEntity.MEDIA_HINT_NONE },
-        // The Room flow starts with an empty value while the conversation loads.
-        // Keep the stats safe during that short state; timestamps are only rendered
-        // once at least one message is present.
-        firstTimestamp = messages.minOfOrNull { it.timestamp } ?: 0L,
-        latestTimestamp = messages.maxOfOrNull { it.timestamp } ?: 0L
-    )
-}
-
-private fun formatConversationDate(timestamp: Long): String =
-    SimpleDateFormat("d MMM, h:mm a", Locale.getDefault()).format(Date(timestamp))
 
 @Composable
 private fun InChatFilterToggleChip(

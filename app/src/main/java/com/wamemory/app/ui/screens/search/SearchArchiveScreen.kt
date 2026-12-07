@@ -27,7 +27,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.paging.LoadState
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.compose.itemKey
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,6 +37,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -44,6 +47,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -54,6 +58,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,6 +67,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -82,7 +88,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.wamemory.app.data.local.entity.NotificationMessageEntity
+import com.wamemory.app.ui.components.ContactAvatar
 import com.wamemory.app.ui.components.PlatformBadge
+import com.wamemory.app.ui.theme.AiBlue
+import com.wamemory.app.ui.theme.AiTeal
 import com.wamemory.app.ui.theme.CharcoalBorder
 import com.wamemory.app.ui.theme.CharcoalDarkest
 import com.wamemory.app.ui.theme.CharcoalSurface
@@ -91,16 +100,14 @@ import com.wamemory.app.ui.theme.DividerColor
 import com.wamemory.app.ui.theme.InstagramPink
 import com.wamemory.app.ui.theme.StatusDeletedNotice
 import com.wamemory.app.ui.theme.StatusEdited
+import com.wamemory.app.ui.theme.TealAccent
 import com.wamemory.app.ui.theme.TextMuted
 import com.wamemory.app.ui.theme.TextPrimary
 import com.wamemory.app.ui.theme.TextSecondary
 import com.wamemory.app.ui.theme.WhatsAppBusinessTeal
 import com.wamemory.app.ui.theme.WhatsAppGreen
 import com.wamemory.app.util.AvatarHelper
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
-import java.util.Locale
+import com.wamemory.app.util.DateFormatters
 
 @Composable
 fun SearchArchiveScreen(
@@ -108,14 +115,17 @@ fun SearchArchiveScreen(
     onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier,
     messagesViewModel: com.wamemory.app.ui.screens.messages.MessagesViewModel? = null,
-    onNavigateToConversation: (String, String?, Long?) -> Unit = { _, _, _ -> }
+    onNavigateToConversation: (String, String?, Long?, String) -> Unit = { _, _, _, _ -> }
 ) {
     val query by viewModel.query.collectAsStateWithLifecycle()
     val selectedPackage by viewModel.selectedPackage.collectAsStateWithLifecycle()
     val dateRangePreset by viewModel.dateRangePreset.collectAsStateWithLifecycle()
     val isDeletedOnly by viewModel.isDeletedOnly.collectAsStateWithLifecycle()
     val isEditedOnly by viewModel.isEditedOnly.collectAsStateWithLifecycle()
-    val rawResults by viewModel.searchResults.collectAsStateWithLifecycle()
+    val isSemanticMode by viewModel.isSemanticMode.collectAsStateWithLifecycle()
+    val isSemanticSearching by viewModel.isSemanticSearching.collectAsStateWithLifecycle()
+    val semanticRagResult by viewModel.semanticRagResult.collectAsStateWithLifecycle()
+    val pagedResults = viewModel.pagedSearchResults.collectAsLazyPagingItems()
 
     // Recent searches remembered locally
     var recentSearches by rememberSaveable {
@@ -126,50 +136,15 @@ fun SearchArchiveScreen(
     val searchInteractionSource = remember { MutableInteractionSource() }
     val isSearchFocused by searchInteractionSource.collectIsFocusedAsState()
 
-    val conversations = messagesViewModel?.conversations?.collectAsStateWithLifecycle()?.value ?: emptyList()
-    val totalCount = remember(conversations) { conversations.sumOf { it.messageCount } }
-    val waCount = remember(conversations) {
-        conversations.filter { it.packageName == NotificationMessageEntity.PKG_WHATSAPP }.sumOf { it.messageCount }
-    }
-    val igCount = remember(conversations) {
-        conversations.filter { it.packageName == NotificationMessageEntity.PKG_INSTAGRAM }.sumOf { it.messageCount }
-    }
-    val bizCount = remember(conversations) {
-        conversations.filter { it.packageName == NotificationMessageEntity.PKG_WHATSAPP_BUSINESS }.sumOf { it.messageCount }
-    }
+    val filterCounts = messagesViewModel?.filterCounts?.collectAsStateWithLifecycle()?.value
+    val totalCount = filterCounts?.totalMessages ?: 0
+    val waCount = filterCounts?.waCount ?: 0
+    val igCount = filterCounts?.igCount ?: 0
+    val bizCount = filterCounts?.bizCount ?: 0
 
-    // Results are queried directly from the database through SearchViewModel
-    val filteredResults = rawResults
-
-    // Grouping results chronologically by date
-    val groupedResults = remember(filteredResults) {
-        val todayList = mutableListOf<NotificationMessageEntity>()
-        val yesterdayList = mutableListOf<NotificationMessageEntity>()
-        val earlierList = mutableListOf<NotificationMessageEntity>()
-
-        val now = Calendar.getInstance()
-        val itemCal = Calendar.getInstance()
-
-        filteredResults.forEach { item ->
-            itemCal.timeInMillis = item.timestamp
-            val isSameYear = now.get(Calendar.YEAR) == itemCal.get(Calendar.YEAR)
-            val dayDiff = if (isSameYear) {
-                now.get(Calendar.DAY_OF_YEAR) - itemCal.get(Calendar.DAY_OF_YEAR)
-            } else {
-                -1
-            }
-
-            when (dayDiff) {
-                0 -> todayList.add(item)
-                1 -> yesterdayList.add(item)
-                else -> earlierList.add(item)
-            }
-        }
-
-        buildList {
-            if (todayList.isNotEmpty()) add("Today" to todayList)
-            if (yesterdayList.isNotEmpty()) add("Yesterday" to yesterdayList)
-            if (earlierList.isNotEmpty()) add("Earlier" to earlierList)
+    val isResultsEmpty by remember {
+        derivedStateOf {
+            pagedResults.itemCount == 0 && pagedResults.loadState.refresh !is LoadState.Loading
         }
     }
 
@@ -232,7 +207,7 @@ fun SearchArchiveScreen(
                 },
                 placeholder = {
                     Text(
-                        "Search message keywords, contacts...",
+                        if (isSemanticMode) "Ask a question or search meaning..." else "Search message keywords, contacts...",
                         fontSize = 13.5.sp,
                         color = TextSecondary.copy(alpha = 0.75f)
                     )
@@ -285,6 +260,81 @@ fun SearchArchiveScreen(
                     .heightIn(min = 50.dp),
                 interactionSource = searchInteractionSource
             )
+        }
+
+        // --- Search Mode Segmented Pill Switcher: Keyword (FTS4) vs AI Semantic & Ask ---
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(CharcoalSurface)
+                .border(1.dp, CharcoalBorder, RoundedCornerShape(12.dp))
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(
+                        if (!isSemanticMode) {
+                            Brush.horizontalGradient(listOf(WhatsAppGreen, AiTeal))
+                        } else {
+                            Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent))
+                        }
+                    )
+                    .clickable { viewModel.setSemanticMode(false) }
+                    .padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = null,
+                    tint = if (!isSemanticMode) CharcoalDarkest else TextSecondary,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Keyword (FTS4)",
+                    fontSize = 12.sp,
+                    fontWeight = if (!isSemanticMode) FontWeight.ExtraBold else FontWeight.Medium,
+                    color = if (!isSemanticMode) CharcoalDarkest else TextSecondary
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(
+                        if (isSemanticMode) {
+                            Brush.horizontalGradient(listOf(AiTeal, AiBlue))
+                        } else {
+                            Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent))
+                        }
+                    )
+                    .clickable { viewModel.setSemanticMode(true) }
+                    .padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    tint = if (isSemanticMode) CharcoalDarkest else AiTeal,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "AI Semantic & Ask",
+                    fontSize = 12.sp,
+                    fontWeight = if (isSemanticMode) FontWeight.ExtraBold else FontWeight.Medium,
+                    color = if (isSemanticMode) CharcoalDarkest else TextSecondary
+                )
+            }
         }
 
         // --- Recent Searches (Visible when search field is empty) ---
@@ -644,9 +694,14 @@ fun SearchArchiveScreen(
         }
 
         // --- Results Count Line ---
+        val loadedCount = pagedResults.itemCount
         val resultCountText = when {
-            filteredResults.size == 1 -> "1 result found"
-            filteredResults.isNotEmpty() -> "${filteredResults.size} results found"
+            loadedCount == 1 && pagedResults.loadState.append.endOfPaginationReached -> "1 result found"
+            loadedCount > 0 -> {
+                if (pagedResults.loadState.append.endOfPaginationReached) "$loadedCount results found"
+                else "$loadedCount+ results loaded"
+            }
+            pagedResults.loadState.refresh is LoadState.Loading -> "Searching..."
             query.isNotBlank() -> "No results found for \"$query\""
             else -> "0 results"
         }
@@ -662,14 +717,325 @@ fun SearchArchiveScreen(
                 text = resultCountText,
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = if (filteredResults.isNotEmpty()) TextPrimary else TextSecondary
+                color = if (loadedCount > 0) TextPrimary else TextSecondary
             )
         }
 
         HorizontalDivider(thickness = 0.5.dp, color = DividerColor)
 
-        // --- Results Content: Empty State, Skeletons, or Grouped Results ---
-        if (filteredResults.isEmpty()) {
+        // --- Results Content: AI Semantic/RAG Mode vs Keyword FTS4 Mode ---
+        if (isSemanticMode) {
+            when {
+                query.trim().length < 2 -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                tint = TealAccent,
+                                modifier = Modifier.size(40.dp)
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                text = "Ask your offline memory",
+                                color = TextPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Try natural questions like \"where did we agree to eat?\", \"exam schedule\", or \"electricity bill\". Runs 100% locally using on-device embeddings and OCR.",
+                                color = TextSecondary,
+                                fontSize = 13.sp,
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                lineHeight = 19.sp
+                            )
+                        }
+                    }
+                }
+                isSemanticSearching && semanticRagResult == null -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(color = TealAccent, modifier = Modifier.size(28.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text("Searching offline vectors & OCR...", color = TextSecondary, fontSize = 13.sp)
+                        }
+                    }
+                }
+                else -> {
+                    val rag = semanticRagResult
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        if (rag != null && rag.answerSummary.isNotBlank()) {
+                            item(key = "rag_summary") {
+                                val confPct = (rag.confidence * 100f).toInt().coerceIn(0, 99)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(
+                                            Brush.linearGradient(
+                                                colors = listOf(
+                                                    AiTeal.copy(alpha = 0.14f),
+                                                    AiBlue.copy(alpha = 0.08f),
+                                                    CharcoalSurface
+                                                )
+                                            )
+                                        )
+                                        .border(
+                                            1.dp,
+                                            Brush.horizontalGradient(listOf(AiTeal.copy(alpha = 0.55f), AiBlue.copy(alpha = 0.45f))),
+                                            RoundedCornerShape(16.dp)
+                                        )
+                                        .padding(16.dp)
+                                ) {
+                                    Column {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                                Icon(
+                                                    imageVector = Icons.Default.AutoAwesome,
+                                                    contentDescription = null,
+                                                    tint = AiTeal,
+                                                    modifier = Modifier.size(17.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = "AI Memory Answer · ${rag.engineLabel}",
+                                                    color = AiTeal,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (confPct > 0) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(AiTeal.copy(alpha = 0.18f))
+                                                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "$confPct%",
+                                                        color = AiTeal,
+                                                        fontSize = 10.5.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                        Text(
+                                            text = rag.answerSummary,
+                                            color = TextPrimary,
+                                            fontSize = 14.sp,
+                                            lineHeight = 20.sp
+                                        )
+                                        if (rag.citations.isNotEmpty()) {
+                                            Spacer(modifier = Modifier.height(12.dp))
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                rag.citations.forEach { citation ->
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(9.dp))
+                                                            .background(CharcoalDarkest.copy(alpha = 0.85f))
+                                                            .border(0.75.dp, AiTeal.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
+                                                            .clickable {
+                                                                onNavigateToConversation(
+                                                                    citation.conversationTitle,
+                                                                    null,
+                                                                    citation.messageId,
+                                                                    citation.conversationId
+                                                                )
+                                                            }
+                                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Text(
+                                                            text = citation.conversationTitle,
+                                                            color = TextPrimary,
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = FontWeight.SemiBold
+                                                        )
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Text(
+                                                            text = "${citation.matchPercent}%",
+                                                            color = AiTeal,
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (rag != null && rag.mediaOcrHits.isNotEmpty()) {
+                            item(key = "ocr_header") {
+                                Text(
+                                    text = "IMAGE OCR MATCHES (${rag.mediaOcrHits.size})",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TealAccent,
+                                    letterSpacing = 0.8.sp,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                                )
+                            }
+                            items(
+                                count = rag.mediaOcrHits.size,
+                                key = { idx -> "ocr_${rag.mediaOcrHits[idx].id}" }
+                            ) { idx ->
+                                val img = rag.mediaOcrHits[idx]
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(CharcoalSurface)
+                                        .border(0.75.dp, CharcoalBorder, RoundedCornerShape(10.dp))
+                                        .padding(12.dp)
+                                ) {
+                                    Column {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = img.fileName,
+                                                color = TextPrimary,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (!img.aiTags.isNullOrBlank()) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = img.aiTags,
+                                                    color = TealAccent,
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                        }
+                                        if (!img.ocrText.isNullOrBlank()) {
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                            Text(
+                                                text = img.ocrText.replace('\n', ' ').trim(),
+                                                color = TextSecondary,
+                                                fontSize = 12.sp,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (rag != null && rag.semanticHits.isNotEmpty()) {
+                            item(key = "sem_header") {
+                                Text(
+                                    text = "SEMANTIC MESSAGE MATCHES (${rag.semanticHits.size})",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TextSecondary.copy(alpha = 0.85f),
+                                    letterSpacing = 0.8.sp,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                                )
+                            }
+                            items(
+                                count = rag.semanticHits.size,
+                                key = { idx -> "sem_${rag.semanticHits[idx].message.id}" }
+                            ) { idx ->
+                                val hit = rag.semanticHits[idx]
+                                val msg = hit.message
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(CharcoalSurface)
+                                        .clickable {
+                                            onNavigateToConversation(
+                                                msg.conversationTitle,
+                                                msg.packageName,
+                                                msg.id,
+                                                msg.conversationId
+                                            )
+                                        }
+                                        .padding(12.dp)
+                                ) {
+                                    Column {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                                PlatformBadge(packageName = msg.packageName, size = 14.dp, showRing = false)
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = if (msg.isGroup) "${msg.conversationTitle} · ${msg.senderName}" else msg.conversationTitle,
+                                                    color = TextPrimary,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "${hit.matchPercent}% match",
+                                                color = TealAccent,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = msg.messageText,
+                                            color = TextSecondary,
+                                            fontSize = 13.sp,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = DateFormatters.formatTime12h(msg.timestamp),
+                                            color = TextMuted,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (isResultsEmpty) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -733,28 +1099,40 @@ fun SearchArchiveScreen(
             LazyColumn(
                 modifier = Modifier.fillMaxSize()
             ) {
-                groupedResults.forEach { (sectionHeader, sectionItems) ->
-                    item(key = "header_$sectionHeader") {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = sectionHeader.uppercase(),
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = TextSecondary.copy(alpha = 0.75f),
-                                letterSpacing = 0.8.sp
-                            )
-                        }
+                items(
+                    count = pagedResults.itemCount,
+                    key = pagedResults.itemKey { it.id }
+                ) { index ->
+                    val item = pagedResults[index] ?: return@items
+                    val prevItem = if (index > 0) pagedResults.peek(index - 1) else null
+                    val sectionHeader = remember(item.timestamp) {
+                        DateFormatters.relativeSectionLabel(item.timestamp)
+                    }
+                    val prevSectionHeader = remember(prevItem?.timestamp) {
+                        prevItem?.let { DateFormatters.relativeSectionLabel(it.timestamp) }
                     }
 
-                    items(sectionItems, key = { it.id }) { item ->
+                    Column {
+                        if (prevSectionHeader == null || sectionHeader != prevSectionHeader) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = sectionHeader.uppercase(),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TextSecondary.copy(alpha = 0.75f),
+                                    letterSpacing = 0.8.sp
+                                )
+                            }
+                        }
+
                         SearchResultCard(
                             item = item,
                             query = query,
-                            onClick = { onNavigateToConversation(item.conversationTitle, item.packageName, item.id) }
+                            onClick = { onNavigateToConversation(item.conversationTitle, item.packageName, item.id, item.conversationId) }
                         )
                         HorizontalDivider(
                             modifier = Modifier.padding(start = 72.dp, end = 16.dp),
@@ -764,7 +1142,7 @@ fun SearchArchiveScreen(
                     }
                 }
 
-                item {
+                item(key = "search_bottom_spacer") {
                     Spacer(modifier = Modifier.height(24.dp))
                 }
             }
@@ -823,15 +1201,15 @@ private fun SearchResultCard(
     onClick: () -> Unit
 ) {
     val context = LocalContext.current
-    val avatarFile = remember(item.conversationTitle, item.packageName) {
+    val avatarVersion by AvatarHelper.avatarVersion.collectAsStateWithLifecycle()
+    val avatarFile = remember(item.conversationTitle, item.packageName, avatarVersion) {
         AvatarHelper.getAvatarFile(context, item.conversationTitle, item.packageName)
     }
     val firstLetter = remember(item.conversationTitle) {
         item.conversationTitle.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: ""
     }
     val formattedTime = remember(item.timestamp) {
-        val sdf = SimpleDateFormat("h:mm a", Locale.getDefault())
-        sdf.format(Date(item.timestamp))
+        DateFormatters.formatTime12h(item.timestamp)
     }
     val isDeleted = NotificationMessageEntity.isDeletedNotice(item.status, item.mediaTypeHint, item.messageText)
     val isEdited = item.isEdited || item.status == NotificationMessageEntity.STATUS_EDITED
@@ -858,32 +1236,14 @@ private fun SearchResultCard(
                     .border(1.dp, CharcoalBorder, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                if (avatarFile != null && avatarFile.exists()) {
-                    val imageRequest = remember(avatarFile.absolutePath, avatarFile.lastModified()) {
-                        ImageRequest.Builder(context)
-                            .data(avatarFile)
-                            .memoryCacheKey("${avatarFile.absolutePath}_${avatarFile.lastModified()}")
-                            .diskCacheKey("${avatarFile.absolutePath}_${avatarFile.lastModified()}")
-                            .build()
-                    }
-                    SubcomposeAsyncImage(
-                        model = imageRequest,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                        error = {
-                            if (firstLetter.isNotBlank()) {
-                                Text(firstLetter, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                            } else {
-                                Icon(Icons.Default.Person, null, tint = TextSecondary, modifier = Modifier.size(18.dp))
-                            }
-                        }
-                    )
-                } else if (firstLetter.isNotBlank()) {
-                    Text(firstLetter, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                } else {
-                    Icon(Icons.Default.Person, null, tint = TextSecondary, modifier = Modifier.size(18.dp))
-                }
+                ContactAvatar(
+                    avatarFile = avatarFile,
+                    conversationTitle = item.conversationTitle,
+                    isGroup = item.isGroup,
+                    firstLetter = firstLetter,
+                    letterFontSizeSp = 14f,
+                    iconSizeDp = 18
+                )
             }
 
             PlatformBadge(

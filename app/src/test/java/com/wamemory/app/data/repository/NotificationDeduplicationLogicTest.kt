@@ -1,5 +1,9 @@
 package com.wamemory.app.data.repository
 
+import androidx.paging.PagingSource
+import androidx.paging.PagingState
+import com.wamemory.app.data.local.dao.ConversationDetailStats
+import com.wamemory.app.data.local.dao.ConversationFilterCounts
 import com.wamemory.app.data.local.dao.ConversationSummary
 import com.wamemory.app.data.local.dao.NotificationDao
 import com.wamemory.app.data.local.dao.NotificationStats
@@ -53,6 +57,22 @@ class NotificationDeduplicationLogicTest {
             return messages.find { it.id == id }
         }
 
+        override suspend fun getMessagesByIds(ids: List<Long>): List<NotificationMessageEntity> =
+            messages.filter { it.id in ids }
+
+        override suspend fun searchFtsMessages(ftsQuery: String, limit: Int): List<NotificationMessageEntity> {
+            val tokens = ftsQuery.replace("*", "").split("OR", " ")
+                .map { it.trim().lowercase() }
+                .filter { it.isNotBlank() }
+            return messages.filter { msg ->
+                tokens.any { t ->
+                    msg.messageText.lowercase().contains(t) ||
+                        msg.conversationTitle.lowercase().contains(t) ||
+                        msg.senderName.lowercase().contains(t)
+                }
+            }.sortedByDescending { it.timestamp }.take(limit)
+        }
+
         override suspend fun findByFingerprint(fingerprint: String): NotificationMessageEntity? {
             return messages.find { it.fingerprint == fingerprint }
         }
@@ -94,7 +114,11 @@ class NotificationDeduplicationLogicTest {
                 it.conversationTitle == conversationTitle &&
                 it.senderName == senderName &&
                 it.timestamp == timestamp &&
-                it.messageText != messageText
+                it.messageText != messageText &&
+                it.status != NotificationMessageEntity.STATUS_DELETED_NOTICE &&
+                it.status != NotificationMessageEntity.STATUS_PREVIEW_HIDDEN &&
+                !it.isHiddenPreview &&
+                (it.mediaTypeHint == null || it.mediaTypeHint == NotificationMessageEntity.MEDIA_HINT_NONE)
             }.maxByOrNull { it.id }
         }
 
@@ -165,55 +189,169 @@ class NotificationDeduplicationLogicTest {
         override fun getAllNotifications(): Flow<List<NotificationMessageEntity>> =
             flowOf(messages.sortedWith(NotificationMessageEntity.NEWEST_FIRST_COMPARATOR))
 
+        private fun <T : Any> emptyPagingSource(): PagingSource<Int, T> =
+            object : PagingSource<Int, T>() {
+                override fun getRefreshKey(state: PagingState<Int, T>): Int? = null
+                override suspend fun load(params: LoadParams<Int>): LoadResult<Int, T> =
+                    LoadResult.Page(data = emptyList(), prevKey = null, nextKey = null)
+            }
+
         override fun getMessagesByConversation(
             conversationTitle: String,
-            packageName: String?
+            packageName: String?,
+            conversationId: String
         ): Flow<List<NotificationMessageEntity>> =
             flowOf(
                 messages.filter {
-                    it.conversationTitle.equals(conversationTitle, ignoreCase = true) &&
-                    (packageName == null || it.packageName == packageName || (packageName in listOf("com.whatsapp", "com.whatsapp.w4b") && it.packageName in listOf("com.whatsapp", "com.whatsapp.w4b")))
+                    ((conversationId.isNotEmpty() && it.conversationId == conversationId) ||
+                        (conversationId.isEmpty() && it.conversationTitle.equals(conversationTitle, ignoreCase = true) &&
+                            (packageName == null || it.packageName == packageName)))
                 }.sortedWith(NotificationMessageEntity.OLDEST_FIRST_COMPARATOR)
             )
 
         override suspend fun getMessagesListByConversation(
             conversationTitle: String,
-            packageName: String?
+            packageName: String?,
+            conversationId: String
         ): List<NotificationMessageEntity> =
             messages.filter {
-                it.conversationTitle.equals(conversationTitle, ignoreCase = true) &&
-                (packageName == null || it.packageName == packageName || (packageName in listOf("com.whatsapp", "com.whatsapp.w4b") && it.packageName in listOf("com.whatsapp", "com.whatsapp.w4b")))
+                ((conversationId.isNotEmpty() && it.conversationId == conversationId) ||
+                    (conversationId.isEmpty() && it.conversationTitle.equals(conversationTitle, ignoreCase = true) &&
+                        (packageName == null || it.packageName == packageName)))
             }.sortedWith(NotificationMessageEntity.OLDEST_FIRST_COMPARATOR)
+
+        override fun getMessagesByConversationIdPaged(conversationId: String): PagingSource<Int, NotificationMessageEntity> =
+            emptyPagingSource()
+
+        override fun getConversationDetailStatsById(conversationId: String): Flow<ConversationDetailStats> =
+            flowOf(ConversationDetailStats(0, 0, 0))
+
+        override fun getMessagesByConversationPaged(
+            conversationId: String,
+            conversationTitle: String,
+            packageName: String?,
+            filterMode: String,
+            query: String
+        ): PagingSource<Int, NotificationMessageEntity> = emptyPagingSource()
+
+        override fun getConversationDetailStats(
+            conversationId: String,
+            conversationTitle: String,
+            packageName: String?
+        ): Flow<ConversationDetailStats> = flowOf(ConversationDetailStats(0, 0, 0))
+
+        override suspend fun getMessagePositionDesc(
+            conversationId: String,
+            conversationTitle: String,
+            packageName: String?,
+            targetMessageId: Long
+        ): Int = 0
 
         override suspend fun findMatchingMediaNotification(
             mediaType: String,
             mediaTime: Long,
             minTime: Long,
-            maxTime: Long
+            maxTime: Long,
+            conversationTitle: String?
         ): NotificationMessageEntity? {
             return messages.filter {
                 (it.mediaTypeHint == "PHOTO" && mediaType == "IMAGE" ||
                  it.mediaTypeHint == "VIDEO" && mediaType == "VIDEO" ||
-                 it.mediaTypeHint in listOf("VOICE", "AUDIO") && mediaType == "AUDIO") &&
+                 it.mediaTypeHint in listOf("VOICE", "AUDIO") && mediaType == "AUDIO" ||
+                 it.status == NotificationMessageEntity.STATUS_DELETED_NOTICE) &&
                 (it.thumbnailPath == null || it.thumbnailPath.endsWith("_icon.webp") || it.thumbnailPath.endsWith("_large_icon_big.webp")) &&
                 it.timestamp in minTime..maxTime
-            }.minByOrNull { Math.abs(it.timestamp - mediaTime) }
+            }.minByOrNull {
+                val titlePenalty = if (!conversationTitle.isNullOrBlank() && it.conversationTitle.equals(conversationTitle, ignoreCase = true)) 0L else 100_000_000L
+                titlePenalty + Math.abs(it.timestamp - mediaTime)
+            }
+        }
+
+        override suspend fun countMessagesWithThumbnail(filePath: String): Int =
+            messages.count { it.thumbnailPath == filePath }
+
+        override suspend fun getAllLinkedThumbnailPaths(): List<String> =
+            messages.mapNotNull { it.thumbnailPath }
+
+        override suspend fun getUnlinkedMediaNotifications(limit: Int): List<NotificationMessageEntity> =
+            messages.filter {
+                (it.mediaTypeHint in listOf("PHOTO", "VIDEO", "VOICE", "AUDIO") || it.status == NotificationMessageEntity.STATUS_DELETED_NOTICE) &&
+                    it.thumbnailPath.isNullOrBlank()
+            }.sortedByDescending { it.timestamp }.take(limit)
+
+        override suspend fun countDistinctUnlinkedConversations(
+            mediaType: String,
+            minTime: Long,
+            maxTime: Long
+        ): Int = messages.filter {
+            it.thumbnailPath.isNullOrBlank() && it.timestamp in minTime..maxTime
+        }.map { it.conversationId }.distinct().size
+
+        override suspend fun getMessagesWithThumbnails(): List<NotificationMessageEntity> =
+            messages.filter { !it.thumbnailPath.isNullOrBlank() }
+
+        override suspend fun clearThumbnailByIds(ids: List<Long>): Int {
+            var count = 0
+            for (i in messages.indices) {
+                if (messages[i].id in ids) {
+                    messages[i] = messages[i].copy(thumbnailPath = null)
+                    count++
+                }
+            }
+            return count
         }
 
         override fun getConversationSummaries(): Flow<List<ConversationSummary>> = flowOf(emptyList())
+
+        override fun getRecentConversationSummaries(limit: Int): Flow<List<ConversationSummary>> = flowOf(emptyList())
+
+        override fun getConversationSummariesPaged(
+            filterMode: String,
+            query: String,
+            pinnedKeys: List<String>
+        ): PagingSource<Int, ConversationSummary> = emptyPagingSource()
+
+        override fun getConversationFilterCounts(): Flow<ConversationFilterCounts> =
+            flowOf(ConversationFilterCounts(0, 0, 0, 0, 0, 0, 0, 0))
 
         override fun searchNotifications(
             query: String,
             packageName: String?,
             senderName: String?,
             startTime: Long?,
-            endTime: Long?
+            endTime: Long?,
+            isDeleted: Boolean?,
+            isEdited: Boolean?
         ): Flow<List<NotificationMessageEntity>> = flowOf(emptyList())
+
+        override fun searchNotificationsPaged(
+            query: String,
+            packageName: String?,
+            senderName: String?,
+            startTime: Long?,
+            endTime: Long?,
+            isDeleted: Boolean?,
+            isEdited: Boolean?
+        ): PagingSource<Int, NotificationMessageEntity> = emptyPagingSource()
+
+        override fun searchNotificationsFtsPaged(
+            ftsQuery: String,
+            packageName: String?,
+            senderName: String?,
+            startTime: Long?,
+            endTime: Long?,
+            isDeleted: Boolean?,
+            isEdited: Boolean?
+        ): PagingSource<Int, NotificationMessageEntity> = emptyPagingSource()
 
         override fun getStats(startOfTodayMillis: Long): Flow<NotificationStats> =
             flowOf(NotificationStats(messages.size, 0, 1, 0))
 
-        override suspend fun markConversationAsRead(conversationTitle: String, packageName: String?) {}
+        override suspend fun markConversationAsRead(
+            conversationTitle: String,
+            packageName: String?,
+            conversationId: String
+        ) {}
 
         override suspend fun markAllAsRead(): Int = 0
 
@@ -222,21 +360,54 @@ class NotificationDeduplicationLogicTest {
             return if (removed) 1 else 0
         }
 
-        override suspend fun deleteConversation(conversationTitle: String, packageName: String?): Int {
-            val count = messages.count {
-                it.conversationTitle.equals(conversationTitle, ignoreCase = true) &&
-                (packageName == null || it.packageName == packageName || (packageName in listOf("com.whatsapp", "com.whatsapp.w4b") && it.packageName in listOf("com.whatsapp", "com.whatsapp.w4b")))
+        override suspend fun deleteConversation(
+            conversationTitle: String,
+            packageName: String?,
+            conversationId: String
+        ): Int {
+            val predicate: (NotificationMessageEntity) -> Boolean = {
+                (conversationId.isNotEmpty() && it.conversationId == conversationId) ||
+                    (conversationId.isEmpty() && it.conversationTitle.equals(conversationTitle, ignoreCase = true) &&
+                        (packageName == null || it.packageName == packageName))
             }
-            messages.removeAll {
-                it.conversationTitle.equals(conversationTitle, ignoreCase = true) &&
-                (packageName == null || it.packageName == packageName || (packageName in listOf("com.whatsapp", "com.whatsapp.w4b") && it.packageName in listOf("com.whatsapp", "com.whatsapp.w4b")))
+            val count = messages.count(predicate)
+            messages.removeAll(predicate)
+            return count
+        }
+
+        override suspend fun toggleProtection(id: Long, isProtected: Boolean, protectedAt: Long?): Int {
+            var updated = 0
+            for (i in messages.indices) {
+                if (messages[i].id == id) {
+                    messages[i] = messages[i].copy(isProtected = isProtected, protectedAt = protectedAt)
+                    updated++
+                }
             }
+            return updated
+        }
+
+        override fun getProtectedMessages(): Flow<List<NotificationMessageEntity>> = flowOf(
+            messages.filter { it.isProtected }.sortedByDescending { it.protectedAt ?: 0L }
+        )
+
+        override suspend fun getProtectedMessagesList(): List<NotificationMessageEntity> =
+            messages.filter { it.isProtected }.sortedByDescending { it.protectedAt ?: 0L }
+
+        override suspend fun deleteExpiredUnprotectedMessages(cutoffTimestamp: Long): Int {
+            val count = messages.count { !it.isProtected && it.timestamp < cutoffTimestamp }
+            messages.removeAll { !it.isProtected && it.timestamp < cutoffTimestamp }
             return count
         }
 
         override suspend fun deleteOlderThan(cutoffMillis: Long): Int {
-            val count = messages.count { it.timestamp < cutoffMillis }
-            messages.removeAll { it.timestamp < cutoffMillis }
+            val count = messages.count { !it.isProtected && it.timestamp < cutoffMillis }
+            messages.removeAll { !it.isProtected && it.timestamp < cutoffMillis }
+            return count
+        }
+
+        override suspend fun deleteAllUnprotected(): Int {
+            val count = messages.count { !it.isProtected }
+            messages.removeAll { !it.isProtected }
             return count
         }
 
@@ -244,6 +415,17 @@ class NotificationDeduplicationLogicTest {
             val count = messages.size
             messages.clear()
             return count
+        }
+
+        override suspend fun clearAllMediaThumbnailLinks(): Int {
+            var updated = 0
+            for (i in messages.indices) {
+                if (messages[i].thumbnailPath != null) {
+                    messages[i] = messages[i].copy(thumbnailPath = null)
+                    updated++
+                }
+            }
+            return updated
         }
 
         override suspend fun deleteSelfMessages(): Int {
@@ -340,6 +522,35 @@ class NotificationDeduplicationLogicTest {
 
         override suspend fun getAllForBackup(): List<NotificationMessageEntity> = messages.toList()
 
+        override suspend fun findThreadByNotificationTag(
+            packageName: String,
+            notificationTag: String
+        ): com.wamemory.app.data.local.dao.ThreadIdentityProjection? {
+            return messages.filter {
+                it.packageName == packageName &&
+                it.notificationTag == notificationTag &&
+                !NotificationMessageEntity.isGenericConversationTitle(it.conversationTitle)
+            }.maxByOrNull { it.timestamp }?.let {
+                com.wamemory.app.data.local.dao.ThreadIdentityProjection(
+                    conversationTitle = it.conversationTitle,
+                    isGroup = it.isGroup,
+                    conversationId = it.conversationId
+                )
+            }
+        }
+
+        override suspend fun countDistinctNonGenericTitlesForTag(
+            packageName: String,
+            notificationTag: String
+        ): Int {
+            return messages.filter {
+                it.packageName == packageName &&
+                it.notificationTag == notificationTag &&
+                !NotificationMessageEntity.isGenericConversationTitle(it.conversationTitle) &&
+                it.conversationTitle.isNotBlank()
+            }.map { it.conversationTitle.lowercase() }.distinct().size
+        }
+
         override suspend fun findNonGenericConversationByTag(packageName: String, notificationTag: String): String? {
             return messages.filter {
                 it.packageName == packageName &&
@@ -356,6 +567,18 @@ class NotificationDeduplicationLogicTest {
             }.maxByOrNull { it.timestamp }?.conversationTitle
         }
 
+        override suspend fun countDistinctNonGenericTitlesForKey(
+            packageName: String,
+            notificationKey: String
+        ): Int {
+            return messages.filter {
+                it.packageName == packageName &&
+                it.notificationKey == notificationKey &&
+                !NotificationMessageEntity.isGenericConversationTitle(it.conversationTitle) &&
+                it.conversationTitle.isNotBlank()
+            }.map { it.conversationTitle.lowercase() }.distinct().size
+        }
+
         override suspend fun findRecentActiveConversation(packageName: String, minTime: Long, maxTime: Long): String? {
             return messages.filter {
                 it.packageName == packageName &&
@@ -370,15 +593,36 @@ class NotificationDeduplicationLogicTest {
             }.sortedWith(compareBy({ it.timestamp }, { it.id }))
         }
 
-        override suspend fun updateConversationTitle(id: Long, newConversationTitle: String, newGroupTitle: String?, isGroup: Boolean) {
+        override suspend fun updateConversationTitle(
+            id: Long,
+            newConversationTitle: String,
+            newGroupTitle: String?,
+            isGroup: Boolean,
+            newConversationId: String
+        ) {
             val idx = messages.indexOfFirst { it.id == id }
             if (idx >= 0) {
                 messages[idx] = messages[idx].copy(
                     conversationTitle = newConversationTitle,
                     groupTitle = newGroupTitle,
-                    isGroup = isGroup
+                    isGroup = isGroup,
+                    conversationId = newConversationId
                 )
             }
+        }
+
+        override suspend fun findRecentCallLogInWindow(
+            packageName: String,
+            conversationId: String,
+            minTime: Long,
+            maxTime: Long
+        ): NotificationMessageEntity? {
+            return messages.filter {
+                it.packageName == packageName &&
+                it.conversationId == conversationId &&
+                it.status == NotificationMessageEntity.STATUS_CALL_LOG &&
+                it.timestamp in minTime..maxTime
+            }.maxWithOrNull(compareBy<NotificationMessageEntity> { it.timestamp }.thenBy { it.id })
         }
     }
 
@@ -2960,5 +3204,772 @@ class NotificationDeduplicationLogicTest {
 
         assertEquals("Second callback with 1s clock jitter must be deduplicated to the existing record ID", id1, id2)
         assertEquals("Database must contain exactly 1 message, no duplicate 'Hlo'", 1, fakeDao.messages.size)
+    }
+
+    @Test
+    fun swipeToReply_sameNotificationKeyAndThreadWithNewTimestamp_isSavedAsNormalMessageNotEdited() = runTest {
+        val raw1 = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|1|chat1|1000",
+            notificationId = 1,
+            notificationTag = "chat1",
+            postTime = 1700000010500L,
+            title = "Ali",
+            text = "Are we meeting at 5?",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Ali",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Ali", "Are we meeting at 5?", 1700000010100L)
+            )
+        )
+        repository.saveNotifications(NotificationParser.parseRawData(raw1))
+
+        val rawSwipeReply = raw1.copy(
+            postTime = 1700000020500L,
+            text = "Yes, see you then!",
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Ali", "Are we meeting at 5?", 1700000010100L),
+                ParsedMessagingMessage("Ali", "Yes, see you then!", 1700000020100L)
+            )
+        )
+        repository.saveNotifications(NotificationParser.parseRawData(rawSwipeReply))
+
+        assertEquals(2, fakeDao.messages.size)
+        assertFalse(fakeDao.messages[0].isEdited)
+        assertFalse(fakeDao.messages[1].isEdited)
+        assertEquals(NotificationMessageEntity.STATUS_CAPTURED, fakeDao.messages[1].status)
+        assertEquals("Are we meeting at 5?", fakeDao.messages[0].messageText)
+        assertEquals("Yes, see you then!", fakeDao.messages[1].messageText)
+    }
+
+    @Test
+    fun swipeToReply_appendedMessageSharingTimestampWhileOriginalStillPresent_isNotFlaggedEdited() = runTest {
+        val rawReplySameTs = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|1|chat2|1000",
+            notificationId = 1,
+            notificationTag = "chat2",
+            postTime = 1700000030900L,
+            title = "Sara",
+            text = "Reply in same second",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Sara",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Sara", "First message", 1700000030000L),
+                ParsedMessagingMessage("Sara", "Reply in same second", 1700000030000L)
+            )
+        )
+        repository.saveNotifications(NotificationParser.parseRawData(rawReplySameTs))
+
+        // Also simulate re-delivery of the same notification list
+        repository.saveNotifications(NotificationParser.parseRawData(rawReplySameTs))
+
+        assertEquals(2, fakeDao.messages.size)
+        assertTrue(fakeDao.messages.none { it.isEdited })
+        assertTrue(fakeDao.messages.all { it.status == NotificationMessageEntity.STATUS_CAPTURED })
+    }
+
+    @Test
+    fun trueInPlaceEdit_sameSenderAndTimestampWithOriginalReplaced_isFlaggedEdited() = runTest {
+        val rawOriginal = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|1|chat3|1000",
+            notificationId = 1,
+            notificationTag = "chat3",
+            postTime = 1700000040500L,
+            title = "Zain",
+            text = "Let's met at 5",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Zain",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Zain", "Let's met at 5", 1700000040123L)
+            )
+        )
+        repository.saveNotifications(NotificationParser.parseRawData(rawOriginal))
+
+        val rawEdited = rawOriginal.copy(
+            postTime = 1700000050500L,
+            text = "Let's meet at 5",
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Zain", "Let's meet at 5", 1700000040123L)
+            )
+        )
+        repository.saveNotifications(NotificationParser.parseRawData(rawEdited))
+
+        assertEquals(2, fakeDao.messages.size)
+        assertFalse(fakeDao.messages[0].isEdited)
+        assertTrue(fakeDao.messages[1].isEdited)
+        assertEquals(NotificationMessageEntity.STATUS_EDITED, fakeDao.messages[1].status)
+        assertEquals("Let's met at 5", fakeDao.messages[1].originalText)
+        assertEquals("Let's meet at 5", fakeDao.messages[1].messageText)
+    }
+
+    @Test
+    fun resolveGenericConversationTitle_doesNotUseSharedSummaryNotificationKeyAcrossChats() = runTest {
+        fakeDao.messages.add(
+            NotificationMessageEntity(
+                id = 1L,
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                conversationTitle = "Alice",
+                senderName = "Alice",
+                messageText = "Message in Alice chat",
+                timestamp = 1700000100000L,
+                postTimeMillis = 1700000100000L,
+                notificationKey = "0|com.whatsapp|0|null|1000",
+                notificationId = 0,
+                notificationTag = null,
+                conversationId = NotificationMessageEntity.generateConversationId(
+                    NotificationMessageEntity.PKG_WHATSAPP,
+                    false,
+                    "Alice"
+                )
+            )
+        )
+
+        val genericFromBobSummary = NotificationMessageEntity(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            conversationTitle = "WhatsApp",
+            senderName = "You",
+            messageText = "You sent a voice message",
+            timestamp = 1700000105000L,
+            postTimeMillis = 1700000105000L,
+            notificationKey = "0|com.whatsapp|0|null|1000",
+            notificationId = 0,
+            notificationTag = null
+        )
+
+        val resolved = repository.resolveGenericConversationTitle(genericFromBobSummary)
+        assertEquals("WhatsApp", resolved.conversationTitle)
+    }
+
+    @Test
+    fun saveNotifications_sameNonBlankNotificationTag_alignsThreadIdentityAndConversationId() = runTest {
+        val first = NotificationMessageEntity(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            conversationTitle = "Family Group",
+            senderName = "Mom",
+            messageText = "Dinner ready",
+            timestamp = 1700000200000L,
+            postTimeMillis = 1700000200000L,
+            notificationKey = "0|com.whatsapp|1|group_tag_1|1000",
+            notificationId = 1,
+            notificationTag = "group_tag_1",
+            isGroup = true,
+            groupTitle = "Family Group",
+            conversationId = NotificationMessageEntity.generateConversationId(
+                NotificationMessageEntity.PKG_WHATSAPP,
+                true,
+                "Family Group"
+            ),
+            fingerprint = "fp_tag_1",
+            captureFingerprint = "cfp_tag_1"
+        )
+        repository.saveNotifications(listOf(first))
+
+        val secondWithMissingGroupHeader = first.copy(
+            conversationTitle = "Dad",
+            senderName = "Dad",
+            messageText = "On my way",
+            timestamp = 1700000210000L,
+            isGroup = false,
+            groupTitle = null,
+            conversationId = NotificationMessageEntity.generateConversationId(
+                NotificationMessageEntity.PKG_WHATSAPP,
+                false,
+                "Dad"
+            ),
+            fingerprint = "fp_tag_2",
+            captureFingerprint = "cfp_tag_2"
+        )
+        repository.saveNotifications(listOf(secondWithMissingGroupHeader))
+
+        assertEquals(2, fakeDao.messages.size)
+        assertEquals("Family Group", fakeDao.messages[1].conversationTitle)
+        assertTrue(fakeDao.messages[1].isGroup)
+        assertEquals(fakeDao.messages[0].conversationId, fakeDao.messages[1].conversationId)
+    }
+
+    @Test
+    fun migrateOrphanedGenericConversations_repairsReactionSenderCorruptionWithoutDeleting() = runTest {
+        val badId = NotificationMessageEntity.generateConversationId(
+            NotificationMessageEntity.PKG_INSTAGRAM,
+            true,
+            "hania"
+        )
+        fakeDao.messages.add(
+            NotificationMessageEntity(
+                id = 50L,
+                packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+                conversationTitle = "(_hammad_tahir) hania",
+                senderName = "Reacted 😂 to your message",
+                messageText = "Ok",
+                timestamp = 1700000300000L,
+                postTimeMillis = 1700000300000L,
+                notificationKey = "ig_key_50",
+                notificationId = 50,
+                isGroup = true,
+                groupTitle = "(_hammad_tahir) hania",
+                conversationId = badId,
+                fingerprint = "fp_50",
+                captureFingerprint = "cfp_50"
+            )
+        )
+
+        val migrated = repository.migrateOrphanedGenericConversations(context = null)
+
+        assertTrue(migrated >= 1)
+        assertEquals(1, fakeDao.messages.size)
+        val repaired = fakeDao.messages.single()
+        assertEquals("hania", repaired.conversationTitle)
+        assertEquals("hania", repaired.senderName)
+        assertFalse(repaired.isGroup)
+        assertEquals(null, repaired.groupTitle)
+        assertEquals(
+            NotificationMessageEntity.generateConversationId(
+                NotificationMessageEntity.PKG_INSTAGRAM,
+                false,
+                "hania"
+            ),
+            repaired.conversationId
+        )
+    }
+
+    @Test
+    fun callLogLifecycle_ongoingToFinalizedDuration_updatesSingleRowWithoutDuplicates() = runTest {
+        val convId = NotificationMessageEntity.generateConversationId(
+            NotificationMessageEntity.PKG_WHATSAPP,
+            false,
+            "Ali"
+        )
+        val incoming = NotificationParser.parseCallNotification(
+            RawNotificationData(
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                notificationKey = "0|com.whatsapp|900|ali|1000",
+                notificationId = 900,
+                notificationTag = "ali",
+                postTime = 1700010000000L,
+                title = "Ali",
+                text = "Incoming voice call",
+                subText = null,
+                summaryText = null,
+                bigText = null,
+                conversationTitle = null,
+                isGroupSummary = false,
+                category = android.app.Notification.CATEGORY_CALL,
+                isOngoing = true
+            )
+        ).single().entity
+
+        val id1 = repository.upsertCallLog(incoming)
+        assertTrue(id1 > 0)
+        assertEquals(1, fakeDao.messages.size)
+
+        val ongoing = incoming.copy(
+            messageText = "Ongoing voice call",
+            postTimeMillis = 1700010005000L
+        )
+        val id2 = repository.upsertCallLog(ongoing)
+        assertEquals(id1, id2)
+        assertEquals(1, fakeDao.messages.size)
+        assertEquals("Ongoing voice call", fakeDao.messages.single().messageText)
+
+        repository.finalizeCallLogDuration(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            conversationId = convId,
+            rowId = id1,
+            startedAtMillis = 1700010005000L,
+            endedAtMillis = 1700010130000L, // 2m 5s
+            callTypeLabel = "Voice call",
+            wasAnswered = true,
+            isOutgoing = false
+        )
+
+        assertEquals(1, fakeDao.messages.size)
+        assertEquals("Voice call • 2m 5s", fakeDao.messages.single().messageText)
+
+        // Cleanup noise scan must preserve STATUS_CALL_LOG entries
+        val report = repository.cleanupExistingDuplicatesAndNoise(dryRun = false)
+        assertEquals(0, report.noiseDeletionsCount)
+        assertEquals(1, fakeDao.messages.size)
+    }
+
+    @Test
+    fun callLogLifecycle_missedCallAfterUnansweredRinging_upgradesExistingRow() = runTest {
+        val convId = NotificationMessageEntity.generateConversationId(
+            NotificationMessageEntity.PKG_WHATSAPP,
+            false,
+            "Sara"
+        )
+        val ringing = NotificationParser.parseCallNotification(
+            RawNotificationData(
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                notificationKey = "0|com.whatsapp|901|sara|1000",
+                notificationId = 901,
+                notificationTag = "sara",
+                postTime = 1700011000000L,
+                title = "Sara",
+                text = "Incoming video call",
+                subText = null,
+                summaryText = null,
+                bigText = null,
+                conversationTitle = null,
+                isGroupSummary = false,
+                category = android.app.Notification.CATEGORY_CALL,
+                isOngoing = true
+            )
+        ).single().entity
+
+        val rowId = repository.upsertCallLog(ringing)
+        repository.finalizeCallLogDuration(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            conversationId = convId,
+            rowId = rowId,
+            startedAtMillis = 1700011000000L,
+            endedAtMillis = 1700011020000L,
+            callTypeLabel = "Video call",
+            wasAnswered = false,
+            isOutgoing = false
+        )
+        assertEquals("Unanswered video call", fakeDao.messages.single().messageText)
+
+        val missed = NotificationParser.parseCallNotification(
+            RawNotificationData(
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                notificationKey = "0|com.whatsapp|902|sara|1000",
+                notificationId = 902,
+                notificationTag = "sara",
+                postTime = 1700011021000L,
+                title = "Missed video call",
+                text = "Sara",
+                subText = null,
+                summaryText = null,
+                bigText = null,
+                conversationTitle = null,
+                isGroupSummary = false
+            )
+        ).single().entity
+
+        val upgradedId = repository.upsertCallLog(missed)
+        assertEquals(rowId, upgradedId)
+        assertEquals(1, fakeDao.messages.size)
+        assertEquals("Missed video call", fakeDao.messages.single().messageText)
+        assertFalse(fakeDao.messages.single().isRead)
+    }
+
+    @Test
+    fun swipeToReply_afterNotificationCleared_sameSecondTimestampWithinBurstWindow_isNotFlaggedEdited() = runTest {
+        val rawFirst = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|1|chat_burst|1000",
+            notificationId = 1,
+            notificationTag = "chat_burst",
+            postTime = 1700020000150L,
+            title = "Ali",
+            text = "How are you?",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Ali",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Ali", "How are you?", 1700020000000L)
+            )
+        )
+        repository.saveNotifications(NotificationParser.parseRawData(rawFirst))
+
+        // Notification 1 was cleared/replied-to; Notification 2 arrives 750ms later with same rounded second
+        val rawSwipeReply = rawFirst.copy(
+            postTime = 1700020000900L,
+            text = "Doing great!",
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Ali", "Doing great!", 1700020000000L)
+            )
+        )
+        repository.saveNotifications(NotificationParser.parseRawData(rawSwipeReply))
+
+        assertEquals(2, fakeDao.messages.size)
+        assertTrue(fakeDao.messages.none { it.isEdited })
+        assertTrue(fakeDao.messages.all { it.status == NotificationMessageEntity.STATUS_CAPTURED })
+        assertEquals("Doing great!", fakeDao.messages[1].messageText)
+    }
+
+    @Test
+    fun multiMessageBatch_identicalTextSent10SecondsApart_notDroppedAsHistoryReplay() = runTest {
+        val rawFirst = RawNotificationData(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            notificationKey = "0|com.whatsapp|1|chat_repeat|1000",
+            notificationId = 1,
+            notificationTag = "chat_repeat",
+            postTime = 1700030000200L,
+            title = "Ali",
+            text = "Ok",
+            subText = null,
+            summaryText = null,
+            bigText = null,
+            conversationTitle = "Ali",
+            isGroupSummary = false,
+            isGroupConversation = false,
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Ali", "Ok", 1700030000000L)
+            )
+        )
+        repository.saveNotifications(NotificationParser.parseRawData(rawFirst))
+
+        val rawBatch = rawFirst.copy(
+            postTime = 1700030012500L,
+            text = "Come fast",
+            messagingStyleMessages = listOf(
+                ParsedMessagingMessage("Ali", "Ok", 1700030000000L),
+                ParsedMessagingMessage("Ali", "Ok", 1700030010000L),
+                ParsedMessagingMessage("Ali", "Come fast", 1700030012000L)
+            )
+        )
+        repository.saveNotifications(NotificationParser.parseRawData(rawBatch))
+
+        assertEquals(3, fakeDao.messages.size)
+        assertEquals(listOf("Ok", "Ok", "Come fast"), fakeDao.messages.map { it.messageText })
+    }
+
+    @Test
+    fun saveNotifications_sharedNotificationTagAcrossDistinctChatsAndGroups_neverMixesThreads() = runTest {
+        // 1. Two distinct WhatsApp DMs sharing a tag must remain separate
+        val dm1 = NotificationMessageEntity(
+            packageName = NotificationMessageEntity.PKG_WHATSAPP,
+            conversationTitle = "Dani",
+            senderName = "Dani",
+            messageText = "Hey from Dani",
+            timestamp = 1700040000000L,
+            postTimeMillis = 1700040000000L,
+            notificationKey = "0|com.whatsapp|1|shared_tag|1000",
+            notificationId = 1,
+            notificationTag = "shared_tag",
+            isGroup = false,
+            conversationId = NotificationMessageEntity.generateConversationId(
+                NotificationMessageEntity.PKG_WHATSAPP,
+                false,
+                "Dani"
+            ),
+            fingerprint = "fp_mix_1",
+            captureFingerprint = "cfp_mix_1"
+        )
+        val dm2 = dm1.copy(
+            conversationTitle = "Hamza",
+            senderName = "Hamza",
+            messageText = "Hey from Hamza",
+            timestamp = 1700040010000L,
+            conversationId = NotificationMessageEntity.generateConversationId(
+                NotificationMessageEntity.PKG_WHATSAPP,
+                false,
+                "Hamza"
+            ),
+            fingerprint = "fp_mix_2",
+            captureFingerprint = "cfp_mix_2"
+        )
+
+        // 2. Two distinct Group Chats sharing a tag must remain separate
+        val grp1 = dm1.copy(
+            conversationTitle = "Work Group",
+            senderName = "Ali",
+            messageText = "Sprint review at 3",
+            timestamp = 1700040020000L,
+            isGroup = true,
+            groupTitle = "Work Group",
+            notificationTag = "shared_grp_tag",
+            notificationKey = "0|com.whatsapp|2|shared_grp_tag|1000",
+            conversationId = NotificationMessageEntity.generateConversationId(
+                NotificationMessageEntity.PKG_WHATSAPP,
+                true,
+                "Work Group"
+            ),
+            fingerprint = "fp_mix_3",
+            captureFingerprint = "cfp_mix_3"
+        )
+        val grp2 = grp1.copy(
+            conversationTitle = "Family Group",
+            senderName = "Mom",
+            messageText = "Dinner ready",
+            timestamp = 1700040030000L,
+            groupTitle = "Family Group",
+            conversationId = NotificationMessageEntity.generateConversationId(
+                NotificationMessageEntity.PKG_WHATSAPP,
+                true,
+                "Family Group"
+            ),
+            fingerprint = "fp_mix_4",
+            captureFingerprint = "cfp_mix_4"
+        )
+
+        // 3. Instagram DMs & Groups sharing a static IG tag must NEVER merge
+        val igDm1 = dm1.copy(
+            packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+            conversationTitle = "sara_k",
+            senderName = "sara_k",
+            messageText = "IG DM 1",
+            timestamp = 1700040040000L,
+            notificationTag = "ig_direct",
+            notificationKey = "0|com.instagram.android|10|ig_direct|1000",
+            conversationId = NotificationMessageEntity.generateConversationId(
+                NotificationMessageEntity.PKG_INSTAGRAM,
+                false,
+                "sara_k"
+            ),
+            fingerprint = "fp_mix_5",
+            captureFingerprint = "cfp_mix_5"
+        )
+        val igDm2Generic = igDm1.copy(
+            conversationTitle = "Instagram",
+            senderName = "bilal_m",
+            messageText = "IG DM 2",
+            timestamp = 1700040050000L,
+            conversationId = NotificationMessageEntity.generateConversationId(
+                NotificationMessageEntity.PKG_INSTAGRAM,
+                false,
+                "Instagram"
+            ),
+            fingerprint = "fp_mix_6",
+            captureFingerprint = "cfp_mix_6"
+        )
+        val igGroup = igDm1.copy(
+            conversationTitle = "College Squad",
+            senderName = "usman_99",
+            messageText = "Meetup tomorrow?",
+            timestamp = 1700040060000L,
+            isGroup = true,
+            groupTitle = "College Squad",
+            conversationId = NotificationMessageEntity.generateConversationId(
+                NotificationMessageEntity.PKG_INSTAGRAM,
+                true,
+                "College Squad"
+            ),
+            fingerprint = "fp_mix_7",
+            captureFingerprint = "cfp_mix_7"
+        )
+
+        repository.saveNotifications(listOf(dm1, dm2, grp1, grp2, igDm1, igDm2Generic, igGroup))
+
+        assertEquals("Dani", fakeDao.messages[0].conversationTitle)
+        assertEquals("Hamza", fakeDao.messages[1].conversationTitle)
+        assertEquals("Work Group", fakeDao.messages[2].conversationTitle)
+        assertEquals("Family Group", fakeDao.messages[3].conversationTitle)
+        assertEquals("sara_k", fakeDao.messages[4].conversationTitle)
+        assertEquals("bilal_m", fakeDao.messages[5].conversationTitle)
+        assertEquals("College Squad", fakeDao.messages[6].conversationTitle)
+        assertTrue(fakeDao.messages[6].isGroup)
+    }
+
+    @Test
+    fun repairMisroutedConversationThreads_splitsMixedDmRowsWhilePreservingGroups() = runTest {
+        val daniId = NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_WHATSAPP, false, "Dani")
+        val squadId = NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_INSTAGRAM, true, "College Squad")
+
+        // Properly routed Dani message
+        fakeDao.messages.add(
+            NotificationMessageEntity(
+                id = 1L,
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                conversationTitle = "Dani",
+                senderName = "Dani",
+                messageText = "Dani msg",
+                timestamp = 1700050000000L,
+                postTimeMillis = 1700050000000L,
+                isGroup = false,
+                conversationId = daniId,
+                fingerprint = "fp_r1",
+                captureFingerprint = "cfp_r1"
+            )
+        )
+        // Stray Hamza message trapped inside Dani's 1-on-1 DM
+        fakeDao.messages.add(
+            NotificationMessageEntity(
+                id = 2L,
+                packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                conversationTitle = "Dani",
+                senderName = "Hamza",
+                messageText = "Hamza msg stuck in Dani",
+                timestamp = 1700050005000L,
+                postTimeMillis = 1700050005000L,
+                isGroup = false,
+                conversationId = daniId,
+                fingerprint = "fp_r2",
+                captureFingerprint = "cfp_r2"
+            )
+        )
+        // Legitimate Group Chat with multiple senders must remain together
+        fakeDao.messages.add(
+            NotificationMessageEntity(
+                id = 3L,
+                packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+                conversationTitle = "College Squad",
+                senderName = "ali_1",
+                messageText = "Hi team",
+                timestamp = 1700050010000L,
+                postTimeMillis = 1700050010000L,
+                isGroup = true,
+                groupTitle = "College Squad",
+                conversationId = squadId,
+                fingerprint = "fp_r3",
+                captureFingerprint = "cfp_r3"
+            )
+        )
+        fakeDao.messages.add(
+            NotificationMessageEntity(
+                id = 4L,
+                packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+                conversationTitle = "College Squad",
+                senderName = "sara_2",
+                messageText = "On my way",
+                timestamp = 1700050015000L,
+                postTimeMillis = 1700050015000L,
+                isGroup = true,
+                groupTitle = "College Squad",
+                conversationId = squadId,
+                fingerprint = "fp_r4",
+                captureFingerprint = "cfp_r4"
+            )
+        )
+
+        val repaired = repository.repairMisroutedConversationThreads()
+        assertEquals(1, repaired)
+
+        val msgHamza = fakeDao.messages.single { it.id == 2L }
+        assertEquals("Hamza", msgHamza.conversationTitle)
+        assertFalse(msgHamza.isGroup)
+        assertEquals(
+            NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_WHATSAPP, false, "Hamza"),
+            msgHamza.conversationId
+        )
+
+        val groupRows = fakeDao.messages.filter { it.id in listOf(3L, 4L) }
+        assertTrue(groupRows.all { it.conversationTitle == "College Squad" && it.isGroup && it.conversationId == squadId })
+    }
+
+    @Test
+    fun repairMisroutedConversationThreads_splitsAtGroupAndMergesDuplicateIgSelfHandleIntoHania() = runTest {
+        val haniaId = NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_INSTAGRAM, false, "hania")
+        val selfId = NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_INSTAGRAM, false, "_hammad_tahir")
+        val fdcBadId = NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_WHATSAPP, false, "Fawad FDC @ Fdc batch 25-29")
+        val idiotsId = NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_WHATSAPP, true, "3 idiots 🌚 except Hammad")
+
+        fakeDao.messages.addAll(
+            listOf(
+                // Normal hania row revealing `_hammad_tahir` via subText
+                NotificationMessageEntity(
+                    id = 10L,
+                    packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+                    conversationTitle = "hania",
+                    senderName = "hania",
+                    messageText = "Sent a sticker",
+                    subText = "_hammad_tahir",
+                    timestamp = 1700060000000L,
+                    postTimeMillis = 1700060000000L,
+                    isGroup = false,
+                    conversationId = haniaId,
+                    fingerprint = "fp_ig_10",
+                    captureFingerprint = "cfp_ig_10"
+                ),
+                // Duplicate row wrongly stored under `_hammad_tahir` when subText was null
+                NotificationMessageEntity(
+                    id = 11L,
+                    packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+                    conversationTitle = "_hammad_tahir",
+                    senderName = "hania",
+                    messageText = "Sent a voice message.",
+                    subText = null,
+                    timestamp = 1700060010000L,
+                    postTimeMillis = 1700060010000L,
+                    isGroup = false,
+                    conversationId = selfId,
+                    fingerprint = "fp_ig_11",
+                    captureFingerprint = "cfp_ig_11"
+                ),
+                // Group chat saved under "Fawad FDC @ Fdc batch 25-29"
+                NotificationMessageEntity(
+                    id = 12L,
+                    packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                    conversationTitle = "Fawad FDC @ Fdc batch 25-29",
+                    senderName = "Fawad FDC @ Fdc batch 25-29",
+                    messageText = "ajao yar karachi",
+                    timestamp = 1700060020000L,
+                    postTimeMillis = 1700060020000L,
+                    isGroup = false,
+                    conversationId = fdcBadId,
+                    fingerprint = "fp_wa_12",
+                    captureFingerprint = "cfp_wa_12"
+                ),
+                // Group chat whose senderName still had "@ Group" suffix
+                NotificationMessageEntity(
+                    id = 13L,
+                    packageName = NotificationMessageEntity.PKG_WHATSAPP,
+                    conversationTitle = "3 idiots 🌚 except Hammad",
+                    senderName = "Aoun Abbas DSU 2 @ 3 idiots 🌚 except Hammad",
+                    messageText = "Ready?",
+                    timestamp = 1700060030000L,
+                    postTimeMillis = 1700060030000L,
+                    isGroup = true,
+                    groupTitle = "3 idiots 🌚 except Hammad",
+                    conversationId = idiotsId,
+                    fingerprint = "fp_wa_13",
+                    captureFingerprint = "cfp_wa_13"
+                ),
+                // False-group IG row polluted into hania (`isGroup = true, groupTitle = "hania"`) when sara_k's message was bundled
+                NotificationMessageEntity(
+                    id = 14L,
+                    packageName = NotificationMessageEntity.PKG_INSTAGRAM,
+                    conversationTitle = "hania",
+                    senderName = "sara_k",
+                    messageText = "Hey Hammad",
+                    timestamp = 1700060040000L,
+                    postTimeMillis = 1700060040000L,
+                    isGroup = true,
+                    groupTitle = "hania",
+                    conversationId = NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_INSTAGRAM, true, "hania"),
+                    fingerprint = "fp_ig_14",
+                    captureFingerprint = "cfp_ig_14"
+                )
+            )
+        )
+
+        val repaired = repository.repairMisroutedConversationThreads(context = null)
+        assertEquals(4, repaired)
+
+        val msgHania2 = fakeDao.messages.single { it.id == 11L }
+        assertEquals("hania", msgHania2.conversationTitle)
+        assertEquals(haniaId, msgHania2.conversationId)
+
+        val msgFdc = fakeDao.messages.single { it.id == 12L }
+        assertEquals("Fdc batch 25-29", msgFdc.conversationTitle)
+        assertEquals("Fawad FDC", msgFdc.senderName)
+        assertTrue(msgFdc.isGroup)
+        assertEquals(
+            NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_WHATSAPP, true, "Fdc batch 25-29"),
+            msgFdc.conversationId
+        )
+
+        val msgIdiots = fakeDao.messages.single { it.id == 13L }
+        assertEquals("3 idiots 🌚 except Hammad", msgIdiots.conversationTitle)
+        assertEquals("Aoun Abbas DSU 2", msgIdiots.senderName)
+        assertTrue(msgIdiots.isGroup)
+
+        val msgSara = fakeDao.messages.single { it.id == 14L }
+        assertEquals("sara_k", msgSara.conversationTitle)
+        assertEquals("sara_k", msgSara.senderName)
+        assertFalse(msgSara.isGroup)
+        assertEquals(
+            NotificationMessageEntity.generateConversationId(NotificationMessageEntity.PKG_INSTAGRAM, false, "sara_k"),
+            msgSara.conversationId
+        )
     }
 }

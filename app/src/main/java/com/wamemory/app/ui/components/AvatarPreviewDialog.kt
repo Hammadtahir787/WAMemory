@@ -32,7 +32,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.wamemory.app.data.local.entity.NotificationMessageEntity
@@ -322,11 +326,109 @@ private fun LargeAvatarFallback(isGroup: Boolean, firstLetter: String) {
     }
 }
 
+/**
+ * Lightweight circular contact/group DP composable backed by Coil [AsyncImage] (no per-row SubcomposeLayout).
+ */
+@Composable
+fun ContactAvatar(
+    avatarFile: File?,
+    conversationTitle: String,
+    isGroup: Boolean,
+    firstLetter: String,
+    modifier: Modifier = Modifier,
+    letterFontSizeSp: Float = 17f,
+    iconSizeDp: Int = 20
+) {
+    val context = LocalContext.current
+
+    if (avatarFile != null) {
+        val filePath = avatarFile.absolutePath
+        var isImageReady by remember(filePath) { mutableStateOf(false) }
+        val imageRequest = remember(filePath) {
+            ImageRequest.Builder(context)
+                .data(avatarFile)
+                .size(160)
+                .memoryCacheKey(filePath)
+                .diskCacheKey(filePath)
+                .build()
+        }
+        Box(
+            modifier = modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            if (!isImageReady) {
+                ContactAvatarFallback(
+                    isGroup = isGroup,
+                    firstLetter = firstLetter,
+                    letterFontSizeSp = letterFontSizeSp,
+                    iconSizeDp = iconSizeDp
+                )
+            }
+            AsyncImage(
+                model = imageRequest,
+                contentDescription = "Profile picture for $conversationTitle",
+                contentScale = ContentScale.Crop,
+                filterQuality = androidx.compose.ui.graphics.FilterQuality.Low,
+                onSuccess = { isImageReady = true },
+                onError = { isImageReady = false },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    } else {
+        ContactAvatarFallback(
+            isGroup = isGroup,
+            firstLetter = firstLetter,
+            letterFontSizeSp = letterFontSizeSp,
+            iconSizeDp = iconSizeDp,
+            modifier = modifier
+        )
+    }
+}
+
+@Composable
+fun ContactAvatarFallback(
+    isGroup: Boolean,
+    firstLetter: String,
+    modifier: Modifier = Modifier,
+    letterFontSizeSp: Float = 17f,
+    iconSizeDp: Int = 20
+) {
+    Box(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
+    ) {
+        if (isGroup) {
+            Icon(
+                imageVector = Icons.Default.Group,
+                contentDescription = null,
+                tint = TextSecondary,
+                modifier = Modifier.size(iconSizeDp.dp)
+            )
+        } else if (firstLetter.isNotBlank()) {
+            Text(
+                text = firstLetter,
+                color = TextPrimary,
+                fontSize = letterFontSizeSp.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Default.Person,
+                contentDescription = null,
+                tint = TextSecondary,
+                modifier = Modifier.size(iconSizeDp.dp)
+            )
+        }
+    }
+}
+
 private fun shareAvatarPhoto(context: Context, file: File, conversationTitle: String) {
     try {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val mime = if (file.name.endsWith(".png", ignoreCase = true)) "image/png" else "image/webp"
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "image/webp"
+            type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
